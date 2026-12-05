@@ -11,13 +11,14 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Password reset by email** that doesn't reveal which addresses have accounts, with single-use links bound to the current password and a sign-out everywhere on success.
 - **Browser sessions without exposing the refresh token**: opt in to an HttpOnly, SameSite=Strict refresh cookie, protected by a signed double-submit CSRF token.
 - **Two-factor authentication (TOTP, RFC 6238)** for password and OAuth sign-ins: authenticator-app enrolment, single-use codes (replays and concurrent reuse are refused), hashed one-time recovery codes, per-account guess throttling, seeds encrypted at rest with AES-GCM, and an audited admin reset.
+- **Passkeys (WebAuthn)** for passwordless, phishing-resistant sign-in: discoverable credentials with required user verification, single-use challenges, origin and RP-id checks, cloned-authenticator detection through the signature counter, and self-service rename/remove. Tested end to end against a software authenticator that signs real ES256 assertions.
 - **RBAC** (`admin`, `member`, `guest`) mapped to explicit permissions.
 - **Rate-limited login**: Redis sliding-window limits per account and per IP, run atomically in one Lua script.
 - **File sharing on S3/MinIO**: uploads are hashed and size-capped, downloads go through **short-lived presigned URLs**, per-file **viewer/editor grants** (optionally expiring), and anonymous **share links** with an expiry and an optional download cap that holds under concurrency.
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **334 tests at 99% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **383 tests at 99% coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
@@ -180,6 +181,44 @@ sequenceDiagram
 - **Seeds are encrypted at rest** with AES-256-GCM under `MFA_ENCRYPTION_KEY` (or a key derived from `JWT_SECRET` if unset), with the user id as associated data, so a database dump alone yields no seeds and a ciphertext moved to another row fails to decrypt (and fails closed).
 - **Turning it off** (`POST /auth/mfa/disable`) needs the password and a TOTP or recovery code. An admin can `POST /admin/users/{id}/mfa/reset` for someone who lost both, which also ends that user's sessions. Every step is in the audit log (`auth.mfa_*`, `admin.mfa_reset`).
 
+### Passkeys (WebAuthn)
+
+A passkey replaces both the password and the TOTP code: the private key never leaves the user's device, the browser only signs for the real origin (a look-alike domain gets nothing usable), and user verification (Touch ID, Windows Hello, a security-key PIN) makes it multi-factor on its own. The server side uses [`py_webauthn`](https://github.com/duo-labs/py_webauthn) for the CBOR/COSE parsing and signature checks; the ceremony state, account rules and audit trail are here.
+
+Adding one (signed in, verified email, password if the account has one, like TOTP setup):
+
+1. `POST /auth/passkeys/register/options {"password": ...}` returns `{ceremony_id, public_key}`. Pass `public_key` to `PublicKeyCredential.parseCreationOptionsFromJSON()` and `navigator.credentials.create()`. The user handle is the account's UUID bytes, not the email, and existing passkeys are listed in `excludeCredentials`, so one authenticator can't be registered twice.
+2. `POST /auth/passkeys/register/verify {ceremony_id, credential, name?}` with the browser's `credential.toJSON()`. Stores the COSE public key, signature counter, transports, AAGUID and backup state.
+
+Signing in needs no email at all (discoverable credentials, so nothing reveals whether an account exists):
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as API
+    participant R as Redis
+    participant DB as Postgres
+    B->>S: POST /auth/passkeys/login/options
+    S->>R: SET webauthn:auth:{ceremony_id} = challenge (EX 300)
+    S-->>B: {ceremony_id, public_key: {challenge, rpId, userVerification: required}}
+    B->>B: navigator.credentials.get() - user picks a passkey, Touch ID
+    B->>S: POST /auth/passkeys/login/verify {ceremony_id, credential}
+    S->>R: GETDEL webauthn:auth:{ceremony_id} (single use, even on failure)
+    S->>DB: SELECT credential FOR UPDATE, load owner (active? user handle matches?)
+    S->>S: verify origin, rpId hash, UP+UV flags, ES256/EdDSA/RS256 signature
+    S->>S: counter increased? (0 stays 0 for synced passkeys)
+    S->>DB: new counter, last_used_at, audit auth.login {method: passkey}, COMMIT
+    S-->>B: token pair (X-Token-Delivery: cookie works here too)
+```
+
+- **A challenge answers once.** It is taken out of Redis with `GETDEL` before anything is checked, so a replayed assertion, a second try with a captured one, or five concurrent submissions of one answer get exactly one success (there is a test). Registration ceremonies are also bound to the account that started them.
+- **Cloned authenticators are refused.** A hardware key's counter must strictly increase; a counter at or below the stored value is rejected and audited as `sign_count_regressed`, but only *after* the signature checks out, so a forged request can't raise the alarm. Synced passkeys that always send 0 keep working.
+- **It skips the TOTP step on purpose.** Required user verification already makes it possession plus biometric/PIN, and it is phishing-resistant where TOTP is not; asking for a code after a passkey would add friction and no security.
+- **Throttled per IP, not per account,** so nobody can lock a user out by hammering their passkey; Redis down means `503`. Every failure is audited with a reason (`unknown_ceremony`, `unknown_credential`, `user_handle_mismatch`, `inactive_user`, `invalid_assertion`, `sign_count_regressed`, `malformed_credential`).
+- **Config is checked at startup.** `WEBAUTHN_RP_ID` must be a bare domain and every `WEBAUTHN_ORIGINS` entry must be on it (or a subdomain) and use https, except `http://localhost` for development.
+
+The tests drive the real endpoints with a small software authenticator ([`tests/webauthn_authenticator.py`](tests/webauthn_authenticator.py)) that builds `none` attestations and signs assertions with a P-256 key, with knobs to break each check: wrong origin, wrong RP id, no user verification, wrong key, counter going backwards, foreign user handle.
+
 ### Background cleanup
 
 `python -m app.cleanup` sweeps expired data; Compose runs it as the `cleanup` service (every `CLEANUP_INTERVAL_SECONDS`, default one hour). Use `--once` for cron or a Kubernetes CronJob (it exits non-zero if the sweep fails) and `--dry-run` to only count.
@@ -241,7 +280,7 @@ uv run uvicorn app.main:app_factory --factory --reload
 ```bash
 docker compose up -d postgres redis
 createdb -h localhost -U postgres fileshare_test   # once
-uv run pytest --cov=app        # 334 tests
+uv run pytest --cov=app        # 383 tests
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
@@ -284,6 +323,12 @@ REDIS_URL=redis://localhost:6379/5 loadtest/run.sh
 | POST | `/auth/mfa/verify` | anyone with a challenge | `{"mfa_token", "code" \| "recovery_code"}`; returns a token pair; `401 invalid_mfa_code` / `invalid_mfa_token`; `429` past the per-account cap |
 | POST | `/auth/mfa/recovery-codes` | user with 2FA | `{"code"}`; replaces all recovery codes |
 | POST | `/auth/mfa/disable` | user with 2FA | `{"password", "code" \| "recovery_code"}` |
+| GET | `/auth/passkeys` | user | the account's passkeys (name, device type, backed up, transports, last used) |
+| POST | `/auth/passkeys/register/options` | verified user | `{"password"}` (omit for OAuth-only accounts); returns `{ceremony_id, public_key}` for `navigator.credentials.create()` |
+| POST | `/auth/passkeys/register/verify` | user | `{"ceremony_id", "credential", "name"?}`; `201`; `400 passkey_registration_failed`; `409` if already registered |
+| PATCH/DELETE | `/auth/passkeys/{id}` | owner | rename `{"name"}` / remove |
+| POST | `/auth/passkeys/login/options` | anyone | returns `{ceremony_id, public_key}` for `navigator.credentials.get()`; per-IP limit |
+| POST | `/auth/passkeys/login/verify` | anyone with a passkey | `{"ceremony_id", "credential"}`; returns a token pair (cookie delivery works); `401 invalid_passkey` |
 | POST | `/admin/users/{id}/mfa/reset` | admin | removes the factor and ends the user's sessions |
 | GET | `/users/me` | user | |
 | GET/PATCH | `/admin/users[/{id}]` | admin | change role / deactivate (takes effect immediately) |
@@ -318,8 +363,9 @@ Errors share one shape: `{"error": {"code": "permission_denied", "message": "...
 - **Cleanup keeps dead rows for a while.** Expired refresh tokens stay for the retention period, so for a week a replayed old token is still reported as reuse in the audit log instead of looking like garbage, and owners still see recently expired links. Deleting a rotated token never breaks its successor (`replaced_by_id` is `ON DELETE SET NULL`).
 - **Reset tokens are bound to the password, not stored.** A table of used tokens would work, but binding the token to an HMAC of the password hash gives single use, "a newer reset wins" and "a password change revokes pending resets" for free. The HMAC (rather than a plain digest) keeps the readable JWT from carrying anything derived from the stored hash that could be checked offline.
 - **Cookie delivery is opt-in per login.** API and mobile clients keep the simple JSON contract; browsers get the HttpOnly cookie. Mixing is safe because a body token always wins and never needs CSRF (a cross-site page can't read or send it).
-- **TOTP over SMS or email codes.** It needs no delivery channel (nothing to intercept or SIM-swap, no provider bill) and works offline. It is implemented on `hmac` in ~40 lines and checked against the RFC 4226 and RFC 6238 test vectors rather than pulled in as a dependency. WebAuthn/passkeys would be the stronger next step against phishing.
+- **TOTP over SMS or email codes.** It needs no delivery channel (nothing to intercept or SIM-swap, no provider bill) and works offline. It is implemented on `hmac` in ~40 lines and checked against the RFC 4226 and RFC 6238 test vectors rather than pulled in as a dependency. Passkeys (below) cover phishing resistance; TOTP stays for people without a platform authenticator.
 - **The second factor applies to OAuth too.** A provider vouches for the first factor only; skipping TOTP there would make "Sign in with GitHub" a 2FA bypass for anyone who controls the linked GitHub account.
+- **Passkeys through a vetted library, with the policy kept here.** CBOR, COSE keys and attestation formats are easy to get subtly wrong, so `py_webauthn` does the parsing and signature math; challenge storage, single use, account binding, counter policy, throttling and auditing are this app's. Only `none` attestation is requested: for a consumer-style app the AAGUID is recorded for display, and vetting authenticator makes would mean shipping the FIDO metadata service.
 - **Pinned JWT algorithm and audience/issuer checks.** `alg=none` and algorithm substitution are rejected (there are tests for both).
 
 ## Configuration

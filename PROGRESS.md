@@ -61,9 +61,17 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
   - Checked that a wrong expectation (`LOGIN_MAX_PER_EMAIL=4`) makes k6 exit 99.
 - README: load test section with results, layout block lists `loadtest/` and the newer services, stale test counts fixed (334, 99%).
 
+## Improvement (Dec 5, 2026): passkeys
+
+- **WebAuthn passkeys** (`app/services/passkeys.py`, `app/api/routes/passkeys.py`, migration 0007 `webauthn_credentials`, `py_webauthn` 3.0.1). Registration (verified email + password, user handle = UUID bytes, resident key + UV required, `excludeCredentials`), passwordless discoverable sign-in that skips TOTP, rename/remove, per-account cap (`WEBAUTHN_MAX_CREDENTIALS`).
+- Challenges live in Redis under a random ceremony id and are taken with `GETDEL` (single use, concurrent answers win once); registration ceremonies are bound to their account. Counter regression (cloned key) refused after the signature check; synced passkeys at 0 work. Per-IP throttle, fails closed. Audit: `auth.passkey_registered`, `auth.passkey_removed`, `auth.passkey_login_failed` (with reason), `auth.login {method: passkey}`.
+- Startup validation of `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGINS` (bare domain, origins on it, https except localhost).
+- `tests/webauthn_authenticator.py`: software authenticator (none attestation, ES256 assertions) with knobs for each failure; 49 new tests.
+- Ideas next: passkey as the second step after a password (instead of TOTP); OAuth callback handoff to a frontend with a one-time code.
+
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 334 passed, 0 failed (`uv run pytest`), 99% line+branch coverage.
+- **ALL TESTS PASSING**: 383 passed (334 at the end of the slot, 49 added with passkeys), 0 failed (`uv run pytest`), 99% line+branch coverage.
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.
