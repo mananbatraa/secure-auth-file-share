@@ -1,7 +1,7 @@
 from app.models.audit import AuditEvent
 from app.models.file import AccessLevel, FilePermission, ShareLink, StoredFile, UploadIntent
 from app.models.token import RefreshToken
-from app.models.user import OAuthAccount, RecoveryCode, User
+from app.models.user import OAuthAccount, RecoveryCode, User, WebAuthnCredential
 
 __all__ = [
     "AccessLevel",
@@ -14,4 +14,5 @@ __all__ = [
     "StoredFile",
     "UploadIntent",
     "User",
+    "WebAuthnCredential",
 ]

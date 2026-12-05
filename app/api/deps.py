@@ -19,6 +19,7 @@ from app.services.email_verification import EmailVerificationService
 from app.services.files import FileService
 from app.services.mfa import MfaService
 from app.services.oauth import OAuthService
+from app.services.passkeys import PasskeyService
 from app.services.password_reset import PasswordResetService
 
 _bearer = HTTPBearer(auto_error=False)
@@ -94,6 +95,15 @@ def get_mfa_service(session: SessionDep, resources: ResourcesDep, audit: AuditLo
 
 
 MfaServiceDep = Annotated[MfaService, Depends(get_mfa_service)]
+
+
+def get_passkey_service(
+    session: SessionDep, resources: ResourcesDep, audit: AuditLogDep
+) -> PasskeyService:
+    return PasskeyService(session, resources.settings, resources.redis, resources.limiter, audit)
+
+
+PasskeyServiceDep = Annotated[PasskeyService, Depends(get_passkey_service)]
 
 
 def get_file_service(

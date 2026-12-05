@@ -20,6 +20,7 @@ dependencies = [
   "httpx>=0.27",
   "python-multipart>=0.0.9",
   "structlog>=24.1",
+  "webauthn>=3.0.1",
 ]
 
 [dependency-groups]

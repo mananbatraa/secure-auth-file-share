@@ -6,6 +6,7 @@ import base64
 import binascii
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -69,6 +70,17 @@ class Settings(BaseSettings):
     # Encrypts TOTP seeds at rest. If unset, a key is derived from JWT_SECRET, which then
     # can't be rotated without re-enrolling everyone; set it in production.
     mfa_encryption_key: SecretStr | None = None
+
+    # --- passkeys (WebAuthn) -------------------------------------------------------------
+    # The relying party id is the domain passkeys are bound to (no scheme or port). Every
+    # origin must be that domain or a subdomain of it; the browser enforces the same.
+    webauthn_rp_id: str = "localhost"
+    webauthn_rp_name: str = "Secure File Share"
+    # Origins allowed to run the ceremonies (your frontend), e.g. https://app.example.com.
+    webauthn_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    # How long a registration or sign-in ceremony (its challenge) stays valid.
+    webauthn_challenge_ttl_seconds: int = Field(default=300, ge=30, le=900)
+    webauthn_max_credentials: int = Field(default=10, ge=1, le=50)
 
     # --- email verification -------------------------------------------------------------
     # Unverified accounts can sign in and read what is shared with them, but cannot
@@ -165,9 +177,27 @@ class Settings(BaseSettings):
                 raise ValueError("MFA_ENCRYPTION_KEY must be base64url") from exc
             if len(raw) != 32:
                 raise ValueError("MFA_ENCRYPTION_KEY must decode to 32 bytes")
+        self._check_webauthn()
         if self.download_url_default_ttl_seconds > self.download_url_max_ttl_seconds:
             raise ValueError("DOWNLOAD_URL_DEFAULT_TTL_SECONDS exceeds the max TTL")
         return self
+
+    def _check_webauthn(self) -> None:
+        rp_id = self.webauthn_rp_id
+        if not rp_id or "/" in rp_id or ":" in rp_id or rp_id != rp_id.lower():
+            raise ValueError("WEBAUTHN_RP_ID must be a bare lowercase domain, like example.com")
+        if not self.webauthn_origins:
+            raise ValueError("WEBAUTHN_ORIGINS must list at least one origin")
+        for origin in self.webauthn_origins:
+            parts = urlsplit(origin)
+            host = parts.hostname or ""
+            if parts.scheme not in ("https", "http") or parts.path not in ("", "/"):
+                raise ValueError(f"WEBAUTHN_ORIGINS entry {origin!r} is not an origin")
+            if host != rp_id and not host.endswith("." + rp_id):
+                raise ValueError(f"WEBAUTHN_ORIGINS entry {origin!r} is outside {rp_id}")
+            # Browsers only allow WebAuthn over plain http on localhost.
+            if parts.scheme == "http" and host != "localhost":
+                raise ValueError(f"WEBAUTHN_ORIGINS entry {origin!r} must use https")
 
 
 @lru_cache

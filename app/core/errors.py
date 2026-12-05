@@ -56,6 +56,13 @@ class InvalidMfaCode(NotAuthenticated):
         super().__init__("Invalid or already used authentication code")
 
 
+class InvalidPasskey(NotAuthenticated):
+    code = "invalid_passkey"
+
+    def __init__(self) -> None:
+        super().__init__("Passkey sign-in failed; start again")
+
+
 class PermissionDenied(AppError):
     status_code = 403
     code = "permission_denied"
@@ -94,6 +101,14 @@ class InvalidResetToken(AppError):
 
     def __init__(self) -> None:
         super().__init__("Invalid or expired password reset link")
+
+
+class PasskeyRegistrationFailed(AppError):
+    status_code = 400
+    code = "passkey_registration_failed"
+
+    def __init__(self) -> None:
+        super().__init__("The passkey could not be verified, or the ceremony expired; try again")
 
 
 class NotFound(AppError):

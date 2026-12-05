@@ -54,3 +54,30 @@ def test_admin_has_every_permission() -> None:
 )
 def test_role_matrix(role: Role, permission: Permission, expected: bool) -> None:
     assert has_permission(role, permission) is expected
+
+
+def test_webauthn_accepts_https_origins_on_the_rp_domain_and_subdomains() -> None:
+    s = Settings(
+        webauthn_rp_id="example.com",
+        webauthn_origins=["https://example.com", "https://app.example.com:8443"],
+    )
+    assert s.webauthn_rp_id == "example.com"
+
+
+@pytest.mark.parametrize(
+    ("rp_id", "origins", "message"),
+    [
+        ("https://example.com", ["https://example.com"], "bare lowercase domain"),
+        ("example.com:443", ["https://example.com"], "bare lowercase domain"),
+        ("Example.com", ["https://example.com"], "bare lowercase domain"),
+        ("example.com", [], "at least one origin"),
+        ("example.com", ["https://example.com/login"], "is not an origin"),
+        ("example.com", ["ftp://example.com"], "is not an origin"),
+        ("example.com", ["https://evil-example.com"], "outside example.com"),
+        ("example.com", ["https://example.com.evil.io"], "outside example.com"),
+        ("example.com", ["http://app.example.com"], "must use https"),
+    ],
+)
+def test_webauthn_settings_are_validated(rp_id: str, origins: list[str], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        Settings(webauthn_rp_id=rp_id, webauthn_origins=origins)

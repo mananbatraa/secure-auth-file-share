@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -116,3 +116,46 @@ class MfaVerifyRequest(BaseModel):
     mfa_token: str = Field(min_length=16, max_length=2048)
     code: str | None = Field(default=None, pattern=_TOTP_PATTERN)
     recovery_code: str | None = Field(default=None, min_length=8, max_length=32)
+
+
+# --- passkeys (WebAuthn) ------------------------------------------------------------------
+class PasskeyRegisterOptionsRequest(BaseModel):
+    # Required when the account has a password; OAuth-only accounts omit it.
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class PasskeyCeremony(BaseModel):
+    """Pass ``public_key`` to ``PublicKeyCredential.parseCreationOptionsFromJSON`` (or
+    ``parseRequestOptionsFromJSON``) and send ``ceremony_id`` back with the result."""
+
+    ceremony_id: str
+    public_key: dict[str, Any]
+
+
+class PasskeyRegisterRequest(BaseModel):
+    ceremony_id: str = Field(min_length=16, max_length=64)
+    # The browser's ``PublicKeyCredential.toJSON()``.
+    credential: dict[str, Any]
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class PasskeyLoginRequest(BaseModel):
+    ceremony_id: str = Field(min_length=16, max_length=64)
+    credential: dict[str, Any]
+
+
+class PasskeyRename(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class PasskeyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    device_type: str
+    backed_up: bool
+    transports: list[str]
+    aaguid: str
+    created_at: datetime
+    last_used_at: datetime | None
