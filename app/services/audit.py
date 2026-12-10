@@ -27,6 +27,8 @@ class AuditAction(StrEnum):
     REFRESH_REUSE = "auth.refresh_reuse_detected"
     LOGOUT = "auth.logout"
     LOGOUT_ALL = "auth.logout_all"
+    SESSION_REVOKED = "auth.session_revoked"
+    SESSIONS_REVOKED_OTHERS = "auth.sessions_revoked_others"
     EMAIL_VERIFICATION_SENT = "auth.email_verification_sent"
     EMAIL_VERIFIED = "auth.email_verified"
     UNVERIFIED_PASSWORD_REMOVED = "auth.unverified_password_removed"  # noqa: S105

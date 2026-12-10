@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from app.core.errors import (
     Conflict,
     InvalidCredentials,
     InvalidToken,
+    NotFound,
     TokenReuseDetected,
     ValidationFailed,
 )
@@ -40,6 +41,18 @@ log = structlog.get_logger(__name__)
 class ClientInfo:
     ip_address: str | None = None
     user_agent: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveSession:
+    """One signed-in device: a refresh-token family whose newest token is still usable."""
+
+    id: uuid.UUID
+    signed_in_at: datetime
+    last_refreshed_at: datetime
+    expires_at: datetime
+    ip_address: str | None
+    user_agent: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,14 +161,21 @@ class AuthService:
         family_id: uuid.UUID | None = None,
         commit: bool = True,
     ) -> tuple[IssuedTokens, RefreshToken]:
+        family_id = family_id or uuid.uuid4()
+        # The access token names its session (``sid``), so revoking that one session
+        # stops its access tokens at once instead of when they expire.
         access, _ = create_access_token(
-            self.settings, user_id=user.id, role=user.role.value, token_version=user.token_version
+            self.settings,
+            user_id=user.id,
+            role=user.role.value,
+            token_version=user.token_version,
+            session_id=family_id,
         )
         raw_refresh = new_opaque_token()
         row = RefreshToken(
             id=uuid.uuid4(),
             user_id=user.id,
-            family_id=family_id or uuid.uuid4(),
+            family_id=family_id,
             token_hash=hash_opaque_token(raw_refresh),
             expires_at=utcnow() + timedelta(seconds=self.settings.refresh_token_ttl_seconds),
             ip_address=client.ip_address,
@@ -269,6 +289,98 @@ class AuthService:
             )
         if commit:
             await self.session.commit()
+
+    # --- sessions (devices) -------------------------------------------------------------
+    async def list_sessions(self, user_id: uuid.UUID) -> list[ActiveSession]:
+        """The user's signed-in sessions, most recently refreshed first.
+
+        A family's *head* is its only unused token (rotation marks the old one used under
+        a row lock), so a session is active while its head is unrevoked and unexpired.
+        """
+        first = (
+            select(
+                RefreshToken.family_id.label("family_id"),
+                func.min(RefreshToken.created_at).label("signed_in_at"),
+            )
+            .where(RefreshToken.user_id == user_id)
+            .group_by(RefreshToken.family_id)
+            .subquery()
+        )
+        rows = await self.session.execute(
+            select(RefreshToken, first.c.signed_in_at)
+            .join(first, first.c.family_id == RefreshToken.family_id)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.used_at.is_(None),
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > utcnow(),
+            )
+            .order_by(RefreshToken.created_at.desc(), RefreshToken.id)
+        )
+        return [
+            ActiveSession(
+                id=head.family_id,
+                signed_in_at=signed_in_at,
+                last_refreshed_at=head.created_at,
+                expires_at=head.expires_at,
+                ip_address=head.ip_address,
+                user_agent=head.user_agent,
+            )
+            for head, signed_in_at in rows
+        ]
+
+    async def revoke_session(
+        self, user_id: uuid.UUID, session_id: uuid.UUID, *, actor_id: uuid.UUID
+    ) -> None:
+        """End one session: its refresh token stops working and so do its access tokens.
+
+        Scoped to ``user_id`` so one user can't probe or end another's sessions (404).
+        Idempotent for a session that is already over.
+        """
+        owned = await self.session.scalar(
+            select(func.count())
+            .select_from(RefreshToken)
+            .where(RefreshToken.family_id == session_id, RefreshToken.user_id == user_id)
+        )
+        if not owned:
+            raise NotFound("Session not found")
+        await self._revoke_family(session_id)
+        self.audit.record(
+            AuditAction.SESSION_REVOKED,
+            actor_id=actor_id,
+            target_type="token_family",
+            target_id=session_id,
+            user_id=str(user_id),
+            by_admin=actor_id != user_id,
+        )
+        await self.session.commit()
+        log.info("session_revoked", user_id=str(user_id), family_id=str(session_id))
+
+    async def revoke_other_sessions(self, user: User, current: uuid.UUID) -> int:
+        """Sign out every other device, keeping ``current``. Returns how many ended."""
+        ending = {s.id for s in await self.list_sessions(user.id)} - {current}
+        # Revoke every other family, not just the listed ones: an expired session's access
+        # tokens may still be live for a few minutes and should die too.
+        await self.session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user.id,
+                RefreshToken.family_id != current,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=utcnow())
+        )
+        families = ending
+        self.audit.record(
+            AuditAction.SESSIONS_REVOKED_OTHERS,
+            actor_id=user.id,
+            target_type="user",
+            target_id=user.id,
+            kept=str(current),
+            count=len(families),
+        )
+        await self.session.commit()
+        return len(families)
 
     async def _revoke_family(self, family_id: uuid.UUID) -> None:
         await self.session.execute(

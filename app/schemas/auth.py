@@ -159,3 +159,19 @@ class PasskeyOut(BaseModel):
     aaguid: str
     created_at: datetime
     last_used_at: datetime | None
+
+
+class SessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    current: bool = False
+    signed_in_at: datetime
+    last_refreshed_at: datetime
+    expires_at: datetime
+    ip_address: str | None
+    user_agent: str | None
+
+
+class SessionsRevoked(BaseModel):
+    revoked: int

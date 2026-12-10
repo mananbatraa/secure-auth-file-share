@@ -5,13 +5,14 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import EmailNotVerified, InvalidToken, NotAuthenticated, PermissionDenied
 from app.core.rbac import Permission, has_permission
-from app.core.security import decode_access_token
-from app.models import User
+from app.core.security import AccessClaims, decode_access_token
+from app.models import RefreshToken, User
 from app.resources import Resources
 from app.services.audit import AuditLog
 from app.services.auth import AuthService, ClientInfo
@@ -122,18 +123,45 @@ def get_oauth_service(resources: ResourcesDep) -> OAuthService:
 OAuthServiceDep = Annotated[OAuthService, Depends(get_oauth_service)]
 
 
-async def get_current_user(
-    session: SessionDep,
+async def get_access_claims(
     settings: SettingsDep,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-) -> User:
+) -> AccessClaims:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise NotAuthenticated()
-    claims = decode_access_token(settings, credentials.credentials)
-    user = await session.get(User, claims.user_id)
+    return decode_access_token(settings, credentials.credentials)
+
+
+AccessClaimsDep = Annotated[AccessClaims, Depends(get_access_claims)]
+
+
+async def get_current_user(session: SessionDep, claims: AccessClaimsDep) -> User:
+    if claims.session_id is None:
+        user = await session.get(User, claims.user_id)
+        session_live = True
+    else:
+        # One round trip: the user plus "is this token's session still signed in?".
+        # A session is live while any token of its family is unrevoked; logout, a
+        # per-device sign-out and refresh-token reuse detection all revoke the family.
+        live = (
+            select(RefreshToken.id)
+            .where(
+                RefreshToken.family_id == claims.session_id,
+                RefreshToken.user_id == claims.user_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .exists()
+        )
+        row = (await session.execute(select(User, live).where(User.id == claims.user_id))).first()
+        user, session_live = (row[0], bool(row[1])) if row is not None else (None, False)
     # token_version makes logout-everywhere / role changes take effect immediately,
     # instead of waiting for outstanding access tokens to expire.
-    if user is None or not user.is_active or user.token_version != claims.token_version:
+    if (
+        user is None
+        or not session_live
+        or not user.is_active
+        or user.token_version != claims.token_version
+    ):
         raise InvalidToken()
     return user
 

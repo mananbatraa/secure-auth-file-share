@@ -51,6 +51,15 @@ def test_access_token_roundtrip() -> None:
     assert claims.role == "member"
     assert claims.token_version == 3
     assert abs((claims.expires_at - exp).total_seconds()) < 1
+    assert claims.session_id is None
+
+
+def test_access_token_carries_its_session() -> None:
+    sid = uuid.uuid4()
+    token, _ = create_access_token(
+        SETTINGS, user_id=uuid.uuid4(), role="member", token_version=0, session_id=sid
+    )
+    assert decode_access_token(SETTINGS, token).session_id == sid
 
 
 def _payload(**overrides: object) -> dict[str, object]:
@@ -79,8 +88,19 @@ def _payload(**overrides: object) -> dict[str, object]:
         {"type": "refresh"},
         {"ver": None},
         {"sub": "not-a-uuid"},
+        {"sid": "not-a-uuid"},
+        {"sid": 12345},
     ],
-    ids=["expired", "audience", "issuer", "wrong-type", "missing-version", "bad-subject"],
+    ids=[
+        "expired",
+        "audience",
+        "issuer",
+        "wrong-type",
+        "missing-version",
+        "bad-subject",
+        "bad-session",
+        "non-string-session",
+    ],
 )
 def test_rejects_invalid_claims(overrides: dict[str, object]) -> None:
     token = jwt.encode(_payload(**overrides), _secret(), algorithm="HS256")

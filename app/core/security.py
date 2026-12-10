@@ -73,10 +73,18 @@ class AccessClaims:
     token_version: int
     jti: str
     expires_at: datetime
+    # The session (refresh-token family) the token was minted for. ``None`` only for
+    # tokens issued before sessions were tracked; they expire within the access TTL.
+    session_id: uuid.UUID | None = None
 
 
 def create_access_token(
-    settings: Settings, *, user_id: uuid.UUID, role: str, token_version: int
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    role: str,
+    token_version: int,
+    session_id: uuid.UUID | None = None,
 ) -> tuple[str, datetime]:
     now = utcnow()
     expires_at = now + timedelta(seconds=settings.access_token_ttl_seconds)
@@ -92,6 +100,8 @@ def create_access_token(
         "exp": expires_at,
         "jti": uuid.uuid4().hex,
     }
+    if session_id is not None:
+        payload["sid"] = str(session_id)
     token = jwt.encode(
         payload, settings.jwt_secret.get_secret_value(), algorithm=settings.jwt_algorithm
     )
@@ -301,6 +311,7 @@ def decode_access_token(settings: Settings, token: str) -> AccessClaims:
             token_version=int(payload["ver"]),
             jti=str(payload["jti"]),
             expires_at=datetime.fromtimestamp(payload["exp"], tz=UTC),
+            session_id=uuid.UUID(payload["sid"]) if "sid" in payload else None,
         )
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         raise InvalidToken() from exc
