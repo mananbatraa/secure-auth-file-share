@@ -78,7 +78,7 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 397 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions), 0 failed (`uv run pytest`), 98% line+branch coverage locally.
+- **ALL TESTS PASSING**: 397 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions), 0 failed; CI runs all 399 at 99% line+branch coverage.
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.
