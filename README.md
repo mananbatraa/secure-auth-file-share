@@ -6,6 +6,7 @@ A FastAPI backend with production-style authentication and file sharing:
 
 - **JWT access tokens** (short-lived) plus **opaque refresh tokens with rotation and reuse detection**. Replaying a rotated refresh token revokes the whole session family.
 - **Instant revocation**: "log out everywhere", password changes, role changes and deactivation invalidate outstanding access tokens immediately, without a token blocklist.
+- **Device (session) management**: list your signed-in devices (first sign-in, last refresh, IP, user agent, which one is "this device"), sign one out, or sign out everywhere else. Access tokens carry their session id, so ending a session (or logging out, or a detected refresh-token replay) kills that session's access tokens at once, not 15 minutes later. Admins can see and end a user's sessions too.
 - **OAuth login** with GitHub and Google (authorization code + `state` + PKCE), linking accounts by *verified* email only.
 - **Email verification** for password sign-ups: signed, expiring links bound to the address; unverified accounts can sign in and read what is shared with them but can't upload or share. Signing in with OAuth over an unverified squatted account strips its password and sessions (pre-account-takeover defense).
 - **Password reset by email** that doesn't reveal which addresses have accounts, with single-use links bound to the current password and a sign-out everywhere on success.
@@ -18,7 +19,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **383 tests at 99% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **399 tests at 98%+ coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
@@ -73,6 +74,25 @@ sequenceDiagram
 ```
 
 The token row is read with `SELECT … FOR UPDATE`, so two simultaneous refreshes with the same token serialize: exactly one wins, and the other is treated as a replay.
+
+### Sessions and devices
+
+A *session* is one refresh-token family: it starts at sign-in (password, OAuth, 2FA or passkey) and keeps its id through every rotation. Every access token names its session in a `sid` claim, and the auth dependency checks, in the same query that loads the user, that the session still has an unrevoked token:
+
+```sql
+SELECT users.*, EXISTS (SELECT 1 FROM refresh_tokens
+                        WHERE family_id = :sid AND user_id = :sub AND revoked_at IS NULL)
+FROM users WHERE id = :sub
+```
+
+So revoking a family is enough to end a session everywhere, with no Redis blocklist and no extra round trip:
+
+- `DELETE /auth/sessions/{id}` signs one device out (a lost phone, a sign-in you don't recognise). Its access token gets `401` on the very next request.
+- `POST /auth/sessions/revoke-others` keeps this device and ends the rest.
+- `POST /auth/logout` and refresh-token **reuse detection** now also end the session's access tokens. Before, a thief who rotated a stolen refresh token kept a working access token until it expired even after the replay was caught; now the replay ends it (there is a test for exactly that).
+- Admins: `GET /admin/users/{id}/sessions` and `DELETE /admin/users/{id}/sessions/{sid}` for incident response, audited as `auth.session_revoked` with `by_admin: true`.
+
+`GET /auth/sessions` lists live sessions (newest token unused, unrevoked, unexpired), most recently refreshed first, with when it signed in, its last refresh, the IP and user agent of that refresh, and `current: true` on the one the request came from. Session ids are scoped to their owner: someone else's id is a `404`, as is one that doesn't exist. Access tokens minted before `sid` existed are still accepted until they expire (minutes); `logout-all` still ends them through `token_version`.
 
 ### Direct-to-S3 uploads
 
@@ -280,7 +300,7 @@ uv run uvicorn app.main:app_factory --factory --reload
 ```bash
 docker compose up -d postgres redis
 createdb -h localhost -U postgres fileshare_test   # once
-uv run pytest --cov=app        # 383 tests
+uv run pytest --cov=app        # 399 tests
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
@@ -314,6 +334,9 @@ REDIS_URL=redis://localhost:6379/5 loadtest/run.sh
 | POST | `/auth/refresh` | refresh token (body, or cookie + `X-CSRF-Token`) | rotates; replay → `401 refresh_token_reused`; bad CSRF → `403 csrf_failed` |
 | POST | `/auth/logout` | refresh token (body, or cookie + `X-CSRF-Token`) | revokes that session (token family); clears cookies |
 | POST | `/auth/logout-all` | user | revokes all sessions and live access tokens |
+| GET | `/auth/sessions` | user | signed-in devices: `id`, `current`, `signed_in_at`, `last_refreshed_at`, `expires_at`, `ip_address`, `user_agent` |
+| DELETE | `/auth/sessions/{id}` | owner | signs that device out now (refresh and access tokens); `404` if not yours |
+| POST | `/auth/sessions/revoke-others` | user | signs out every other device; returns `{"revoked": n}` |
 | POST | `/auth/change-password` | user | also logs out everywhere |
 | GET | `/auth/oauth/{github,google}/authorize` | anyone | 302 to provider |
 | GET | `/auth/oauth/{provider}/callback` | provider | returns a token pair, or an MFA challenge |
@@ -330,6 +353,7 @@ REDIS_URL=redis://localhost:6379/5 loadtest/run.sh
 | POST | `/auth/passkeys/login/options` | anyone | returns `{ceremony_id, public_key}` for `navigator.credentials.get()`; per-IP limit |
 | POST | `/auth/passkeys/login/verify` | anyone with a passkey | `{"ceremony_id", "credential"}`; returns a token pair (cookie delivery works); `401 invalid_passkey` |
 | POST | `/admin/users/{id}/mfa/reset` | admin | removes the factor and ends the user's sessions |
+| GET/DELETE | `/admin/users/{id}/sessions[/{sid}]` | admin | list a user's sessions / end one |
 | GET | `/users/me` | user | |
 | GET/PATCH | `/admin/users[/{id}]` | admin | change role / deactivate (takes effect immediately) |
 | POST/GET | `/files` | member+ / user | multipart upload (`upload` field); list `?scope=owned\|shared\|all` |
@@ -349,6 +373,7 @@ Errors share one shape: `{"error": {"code": "permission_denied", "message": "...
 
 - **Opaque refresh tokens, stored hashed.** Refresh tokens are 256-bit random strings. Only their SHA-256 is stored, so a database leak doesn't hand out sessions. They are opaque rather than JWTs because they must be revocable and single-use anyway, which needs a database row.
 - **`token_version` instead of an access-token blocklist.** Each user row carries a counter that is embedded in every access token. The API already loads the user on each request, so comparing the counter costs nothing extra, and bumping it kills every outstanding access token at once.
+- **Per-session revocation from the database, not a Redis denylist.** The usual answer for killing one access token early is a `jti`/`sid` denylist in Redis with a TTL. Here the refresh-token family already records whether a session is over, the user row is loaded on every request anyway, and the check rides along as an `EXISTS` on the indexed `family_id` in the same statement. That keeps one source of truth (no window where the database says revoked and the cache doesn't), and authenticated requests don't start failing when Redis does.
 - **Concurrent refresh counts as reuse.** Two refreshes with the same token are indistinguishable from a replay, so the family is revoked. Real clients should serialize refreshes. A short grace window would be friendlier but weakens theft detection; this project chooses strictness.
 - **Login throttling fails closed.** If Redis is down, logins return `503` rather than allowing unlimited guessing (`RATE_LIMIT_FAIL_OPEN=true` flips this). Every attempt counts against the account bucket, and a successful login clears it.
 - **`X-Forwarded-For` is ignored by default.** Otherwise an attacker could rotate a spoofed header to get a fresh IP bucket on each try. Set `TRUST_PROXY_HEADERS=true` only behind a proxy you control.

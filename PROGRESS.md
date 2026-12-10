@@ -69,9 +69,16 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 - `tests/webauthn_authenticator.py`: software authenticator (none attestation, ES256 assertions) with knobs for each failure; 49 new tests.
 - Ideas next: passkey as the second step after a password (instead of TOTP); OAuth callback handoff to a frontend with a one-time code.
 
+## Improvement (Dec 10, 2026): sessions and devices
+
+- Access tokens carry `sid` (the refresh-token family id). `get_current_user` loads the user and `EXISTS(unrevoked token in that family)` in one query, so logout, per-device sign-out and refresh-reuse detection end that session's access tokens immediately. Tokens without `sid` (pre-deploy) still pass until they expire.
+- `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`; admin `GET/DELETE /admin/users/{id}/sessions[/{sid}]`. Audit: `auth.session_revoked` (`by_admin`), `auth.sessions_revoked_others` (`count`, `kept`). No migration: the existing `family_id` index serves the check.
+- `tests/api/test_sessions.py` (13 tests, incl. the thief's access token dying on reuse detection and a forged `sid` being refused) + 3 unit cases for `sid` decoding.
+- Ideas next: passkey as the second step after a password; OAuth callback handoff with a one-time code; "new sign-in" email for an unseen device.
+
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 383 passed (334 at the end of the slot, 49 added with passkeys), 0 failed (`uv run pytest`), 99% line+branch coverage.
+- **ALL TESTS PASSING**: 397 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions), 0 failed (`uv run pytest`), 98% line+branch coverage locally.
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.
