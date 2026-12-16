@@ -19,7 +19,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **417 tests at 98% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **417 tests at 99% coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
