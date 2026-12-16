@@ -76,9 +76,16 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 - `tests/api/test_sessions.py` (13 tests, incl. the thief's access token dying on reuse detection and a forged `sid` being refused) + 3 unit cases for `sid` decoding.
 - Ideas next: passkey as the second step after a password; OAuth callback handoff with a one-time code; "new sign-in" email for an unseen device.
 
+## Improvement (Dec 16, 2026): passkey as the second factor
+
+- On 2FA accounts, a passkey answers the challenge from password/OAuth sign-in instead of a TOTP code. `POST /auth/mfa/passkey/options {mfa_token}` (live challenge only; options list the account's passkeys, UV preferred) then `POST /auth/mfa/verify {mfa_token, passkey: {ceremony_id, credential}}`. Challenge and `/auth/mfa` responses list `methods` (passkey first when one exists). No migration.
+- `PasskeyService._check_assertion` is shared by passwordless sign-in and the second step (`require_user_verification` True/False). Ceremonies stored under `webauthn:mfa:*`, bound to the account; credential lookup scoped to the account. Failures audit as `auth.mfa_failed` (`passkey_<reason>`) and share the per-account MFA throttle; options have their own limit (2x).
+- `tests/api/test_mfa_passkey.py`: 18 tests (another account's key, cross-account and passwordless ceremonies, replay, phishing origin, forged signature, cloned counter, throttle, cookie delivery, OAuth path).
+- Ideas next: passkey-only 2FA (no TOTP needed, recovery codes issued on opt-in); allow a passkey for disable/regenerate; "new sign-in" email for an unseen device.
+
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 397 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions), 0 failed; CI runs all 399 at 99% line+branch coverage.
+- **ALL TESTS PASSING**: 415 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions, 18 with passkey 2FA), 0 failed; CI runs all 417.
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.

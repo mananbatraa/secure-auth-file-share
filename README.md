@@ -12,14 +12,14 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Password reset by email** that doesn't reveal which addresses have accounts, with single-use links bound to the current password and a sign-out everywhere on success.
 - **Browser sessions without exposing the refresh token**: opt in to an HttpOnly, SameSite=Strict refresh cookie, protected by a signed double-submit CSRF token.
 - **Two-factor authentication (TOTP, RFC 6238)** for password and OAuth sign-ins: authenticator-app enrolment, single-use codes (replays and concurrent reuse are refused), hashed one-time recovery codes, per-account guess throttling, seeds encrypted at rest with AES-GCM, and an audited admin reset.
-- **Passkeys (WebAuthn)** for passwordless, phishing-resistant sign-in: discoverable credentials with required user verification, single-use challenges, origin and RP-id checks, cloned-authenticator detection through the signature counter, and self-service rename/remove. Tested end to end against a software authenticator that signs real ES256 assertions.
+- **Passkeys (WebAuthn)** for passwordless, phishing-resistant sign-in: discoverable credentials with required user verification, single-use challenges, origin and RP-id checks, cloned-authenticator detection through the signature counter, and self-service rename/remove. A passkey (or a plain security key) can also **answer the 2FA step after a password or OAuth sign-in**, in place of a TOTP code. Tested end to end against a software authenticator that signs real ES256 assertions.
 - **RBAC** (`admin`, `member`, `guest`) mapped to explicit permissions.
 - **Rate-limited login**: Redis sliding-window limits per account and per IP, run atomically in one Lua script.
 - **File sharing on S3/MinIO**: uploads are hashed and size-capped, downloads go through **short-lived presigned URLs**, per-file **viewer/editor grants** (optionally expiring), and anonymous **share links** with an expiry and an optional download cap that holds under concurrency.
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **399 tests at 99% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **417 tests at 98% coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
@@ -199,6 +199,7 @@ sequenceDiagram
 - **Guessing is throttled per account** (`MFA_MAX_ATTEMPTS` per `MFA_WINDOW_SECONDS`), across login, enable, disable and recovery-code regeneration, and Redis being down fails closed (`503`). Five guesses per five minutes against three valid codes is about 1 in 66,000 per window.
 - **Recovery codes** (`abcde-fghjk`, ~50 bits, no look-alike characters) are stored as HMACs bound to the user and consumed by one conditional `UPDATE`, so each works once. Input is normalised (case, spaces, dashes). `POST /auth/mfa/recovery-codes` with a TOTP code replaces them all.
 - **Seeds are encrypted at rest** with AES-256-GCM under `MFA_ENCRYPTION_KEY` (or a key derived from `JWT_SECRET` if unset), with the user id as associated data, so a database dump alone yields no seeds and a ciphertext moved to another row fails to decrypt (and fails closed).
+- **A passkey can answer the challenge instead of a code.** When the account has a passkey, the challenge lists `methods: ["passkey", "totp", "recovery_code"]`; see [Passkey as the second step](#passkey-as-the-second-step).
 - **Turning it off** (`POST /auth/mfa/disable`) needs the password and a TOTP or recovery code. An admin can `POST /admin/users/{id}/mfa/reset` for someone who lost both, which also ends that user's sessions. Every step is in the audit log (`auth.mfa_*`, `admin.mfa_reset`).
 
 ### Passkeys (WebAuthn)
@@ -236,6 +237,38 @@ sequenceDiagram
 - **It skips the TOTP step on purpose.** Required user verification already makes it possession plus biometric/PIN, and it is phishing-resistant where TOTP is not; asking for a code after a passkey would add friction and no security.
 - **Throttled per IP, not per account,** so nobody can lock a user out by hammering their passkey; Redis down means `503`. Every failure is audited with a reason (`unknown_ceremony`, `unknown_credential`, `user_handle_mismatch`, `inactive_user`, `invalid_assertion`, `sign_count_regressed`, `malformed_credential`).
 - **Config is checked at startup.** `WEBAUTHN_RP_ID` must be a bare domain and every `WEBAUTHN_ORIGINS` entry must be on it (or a subdomain) and use https, except `http://localhost` for development.
+
+#### Passkey as the second step
+
+On an account with 2FA on, a registered passkey can answer the challenge from a password or OAuth sign-in instead of a TOTP code: one tap, and phishing-resistant where a typed code is not. It also covers hardware security keys that aren't discoverable or have no PIN.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as API
+    participant R as Redis
+    participant DB as Postgres
+    B->>S: POST /auth/login {email, password}
+    S-->>B: {mfa_required, mfa_token, methods: [passkey, totp, recovery_code]}
+    B->>S: POST /auth/mfa/passkey/options {mfa_token}
+    S->>S: challenge token valid, unused, token_version matches?
+    S->>R: SET webauthn:mfa:{ceremony_id} {challenge, user_id} EX 300
+    S-->>B: {ceremony_id, public_key: allowCredentials = this account's keys}
+    B->>B: navigator.credentials.get() - tap the key
+    B->>S: POST /auth/mfa/verify {mfa_token, passkey: {ceremony_id, credential}}
+    S->>DB: SELECT user FOR UPDATE
+    S->>R: per-account attempt counter (shared with codes)
+    S->>R: GETDEL ceremony (same account?)
+    S->>DB: SELECT credential WHERE id AND user_id FOR UPDATE
+    S->>S: signature, origin, RP id, counter
+    S->>R: SET mfa-challenge-used:{jti} NX
+    S->>DB: new counter, audit auth.login {mfa: passkey, passkey_id}, COMMIT
+    S-->>B: token pair (cookie delivery works)
+```
+
+- **User verification is preferred, not required, here.** The password already was the knowledge factor, so possession of the key is the second one, the same bar as a TOTP code. The passwordless flow above still requires it, and a test shows the same un-verified assertion passing as a second step and failing as a sign-in on its own.
+- **Bound to the account at every layer.** Options are only handed out for a live challenge token; the ceremony stores the account id; the credential lookup is scoped to that account, so someone who knows the victim's password can't answer with their own passkey (`passkey_unknown_credential`). Ceremonies from the passwordless flow live under a different key and don't work here.
+- **Same rules as a code.** A failed assertion counts against the per-account second-factor throttle and is audited as `auth.mfa_failed` with a `passkey_*` reason; it leaves the challenge usable (for the TOTP app, say) but spends that ceremony. Asking for options has its own, looser per-account limit so it doesn't burn guesses.
 
 The tests drive the real endpoints with a small software authenticator ([`tests/webauthn_authenticator.py`](tests/webauthn_authenticator.py)) that builds `none` attestations and signs assertions with a P-256 key, with knobs to break each check: wrong origin, wrong RP id, no user verification, wrong key, counter going backwards, foreign user handle.
 
@@ -300,7 +333,7 @@ uv run uvicorn app.main:app_factory --factory --reload
 ```bash
 docker compose up -d postgres redis
 createdb -h localhost -U postgres fileshare_test   # once
-uv run pytest --cov=app        # 399 tests
+uv run pytest --cov=app        # 417 tests
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
@@ -340,10 +373,11 @@ REDIS_URL=redis://localhost:6379/5 loadtest/run.sh
 | POST | `/auth/change-password` | user | also logs out everywhere |
 | GET | `/auth/oauth/{github,google}/authorize` | anyone | 302 to provider |
 | GET | `/auth/oauth/{provider}/callback` | provider | returns a token pair, or an MFA challenge |
-| GET | `/auth/mfa` | user | `{enabled, pending, recovery_codes_remaining}` |
+| GET | `/auth/mfa` | user | `{enabled, pending, recovery_codes_remaining, methods}` |
 | POST | `/auth/mfa/totp/setup` | verified user | `{"password"}` (omit for OAuth-only accounts); returns `secret` + `otpauth_uri`; `409` if already on |
 | POST | `/auth/mfa/totp/enable` | user | `{"code"}`; returns 10 recovery codes once |
-| POST | `/auth/mfa/verify` | anyone with a challenge | `{"mfa_token", "code" \| "recovery_code"}`; returns a token pair; `401 invalid_mfa_code` / `invalid_mfa_token`; `429` past the per-account cap |
+| POST | `/auth/mfa/passkey/options` | anyone with a challenge | `{"mfa_token"}`; returns `{ceremony_id, public_key}` listing the account's passkeys; `409` if it has none |
+| POST | `/auth/mfa/verify` | anyone with a challenge | `{"mfa_token", "code" \| "recovery_code" \| "passkey": {"ceremony_id", "credential"}}`; returns a token pair; `401 invalid_mfa_code` / `invalid_mfa_token`; `429` past the per-account cap |
 | POST | `/auth/mfa/recovery-codes` | user with 2FA | `{"code"}`; replaces all recovery codes |
 | POST | `/auth/mfa/disable` | user with 2FA | `{"password", "code" \| "recovery_code"}` |
 | GET | `/auth/passkeys` | user | the account's passkeys (name, device type, backed up, transports, last used) |
