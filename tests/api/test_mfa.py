@@ -105,7 +105,12 @@ async def test_setup_returns_a_seed_but_changes_nothing_until_enabled(
     assert len(_secret(body)) == 20
     assert body["otpauth_uri"].startswith("otpauth://totp/Secure%20File%20Share:")
     status = (await client.get("/auth/mfa", headers=user.headers)).json()
-    assert status == {"enabled": False, "pending": True, "recovery_codes_remaining": 0}
+    assert status == {
+        "enabled": False,
+        "pending": True,
+        "recovery_codes_remaining": 0,
+        "methods": [],
+    }
     # Pending enrolment doesn't affect sign-in.
     assert "access_token" in (await password_login(client, user.email)).json()
 
@@ -178,7 +183,12 @@ async def test_enable_needs_a_valid_code_and_returns_recovery_codes(
     codes = r.json()["recovery_codes"]
     assert len(codes) == len(set(codes)) == resources.settings.mfa_recovery_code_count
     status = (await client.get("/auth/mfa", headers=user.headers)).json()
-    assert status == {"enabled": True, "pending": False, "recovery_codes_remaining": 10}
+    assert status == {
+        "enabled": True,
+        "pending": False,
+        "recovery_codes_remaining": 10,
+        "methods": ["totp", "recovery_code"],
+    }
     assert (await client.get("/users/me", headers=user.headers)).json()["mfa_enabled"] is True
     assert [e.outcome for e in await events(resources, "auth.mfa_enabled")] == ["success"]
     failed = await events(resources, "auth.mfa_failed")
@@ -476,6 +486,7 @@ async def test_disable_needs_password_and_second_factor(
         "enabled": False,
         "pending": False,
         "recovery_codes_remaining": 0,
+        "methods": [],
     }
     assert "access_token" in (await password_login(client, enrolled.user.email)).json()
     async with resources.sessionmaker() as s:

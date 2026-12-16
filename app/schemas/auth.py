@@ -45,7 +45,9 @@ class MfaChallenge(BaseModel):
     mfa_required: Literal[True] = True
     mfa_token: str
     expires_in: int
-    methods: list[Literal["totp", "recovery_code"]] = ["totp", "recovery_code"]
+    # What ``/auth/mfa/verify`` accepts for this account; "passkey" (listed first, as the
+    # phishing-resistant choice) when the account has registered one.
+    methods: list[Literal["passkey", "totp", "recovery_code"]] = ["totp", "recovery_code"]
 
 
 class UserOut(BaseModel):
@@ -86,6 +88,8 @@ class MfaStatus(BaseModel):
     # Enrolment started (seed generated) but not confirmed with a code yet.
     pending: bool
     recovery_codes_remaining: int
+    # Second-step methods available at sign-in (empty when two-factor auth is off).
+    methods: list[Literal["passkey", "totp", "recovery_code"]] = []
 
 
 class TotpSetupRequest(BaseModel):
@@ -112,10 +116,24 @@ class MfaDisableRequest(BaseModel):
     recovery_code: str | None = Field(default=None, min_length=8, max_length=32)
 
 
+class PasskeyAssertion(BaseModel):
+    ceremony_id: str = Field(min_length=16, max_length=64)
+    # The browser's ``PublicKeyCredential.toJSON()``.
+    credential: dict[str, Any]
+
+
 class MfaVerifyRequest(BaseModel):
+    """The challenge plus exactly one of ``code``, ``recovery_code`` or ``passkey``."""
+
     mfa_token: str = Field(min_length=16, max_length=2048)
     code: str | None = Field(default=None, pattern=_TOTP_PATTERN)
     recovery_code: str | None = Field(default=None, min_length=8, max_length=32)
+    # Answer to a ceremony from ``/auth/mfa/passkey/options``.
+    passkey: PasskeyAssertion | None = None
+
+
+class MfaPasskeyOptionsRequest(BaseModel):
+    mfa_token: str = Field(min_length=16, max_length=2048)
 
 
 # --- passkeys (WebAuthn) ------------------------------------------------------------------
@@ -139,9 +157,8 @@ class PasskeyRegisterRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
 
 
-class PasskeyLoginRequest(BaseModel):
-    ceremony_id: str = Field(min_length=16, max_length=64)
-    credential: dict[str, Any]
+class PasskeyLoginRequest(PasskeyAssertion):
+    pass
 
 
 class PasskeyRename(BaseModel):

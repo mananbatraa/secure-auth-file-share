@@ -9,8 +9,10 @@ from app.api import session_cookies
 from app.api.deps import AuthServiceDep, ClientDep, CurrentUser, MfaServiceDep, SettingsDep
 from app.schemas.auth import (
     MfaDisableRequest,
+    MfaPasskeyOptionsRequest,
     MfaStatus,
     MfaVerifyRequest,
+    PasskeyCeremony,
     RecoveryCodesOut,
     TokenPair,
     TotpCodeRequest,
@@ -18,6 +20,7 @@ from app.schemas.auth import (
     TotpSetupRequest,
 )
 from app.services.audit import AuditAction
+from app.services.mfa import PasskeyAnswer
 
 router = APIRouter(prefix="/auth/mfa", tags=["mfa"])
 
@@ -33,6 +36,7 @@ async def mfa_status(user: CurrentUser, mfa: MfaServiceDep) -> MfaStatus:
         enabled=user.mfa_enabled,
         pending=user.totp_secret is not None and not user.mfa_enabled,
         recovery_codes_remaining=await mfa.recovery_codes_remaining(user),
+        methods=list(await mfa.methods_for(user)),
     )
 
 
@@ -79,6 +83,20 @@ async def mfa_disable(body: MfaDisableRequest, user: CurrentUser, mfa: MfaServic
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.post("/passkey/options", response_model=PasskeyCeremony)
+async def mfa_passkey_options(
+    body: MfaPasskeyOptionsRequest, mfa: MfaServiceDep
+) -> PasskeyCeremony:
+    """Second sign-in step with a passkey: options for ``navigator.credentials.get()``.
+
+    Needs the ``mfa_token`` from login. The options list only this account's passkeys;
+    send the browser's answer to ``/auth/mfa/verify`` as ``passkey``. Each ceremony can
+    be answered once.
+    """
+    ceremony = await mfa.begin_passkey_challenge(body.mfa_token)
+    return PasskeyCeremony(ceremony_id=ceremony.ceremony_id, public_key=ceremony.public_key)
+
+
 @router.post("/verify", response_model=TokenPair)
 async def mfa_verify(
     body: MfaVerifyRequest,
@@ -89,15 +107,25 @@ async def mfa_verify(
     request: Request,
     response: Response,
 ) -> TokenPair:
-    """Second sign-in step: the challenge from login plus a TOTP or recovery code.
+    """Second sign-in step: the challenge from login plus a TOTP code, a recovery code
+    or a passkey assertion (from ``/auth/mfa/passkey/options``).
 
     Honours ``X-Token-Delivery: cookie`` like ``/auth/login``.
     """
     verified = await mfa.verify_challenge(
-        body.mfa_token, code=body.code, recovery_code=body.recovery_code
+        body.mfa_token,
+        code=body.code,
+        recovery_code=body.recovery_code,
+        passkey=(
+            PasskeyAnswer(body.passkey.ceremony_id, body.passkey.credential)
+            if body.passkey
+            else None
+        ),
     )
     method = verified.claims.method
     details = {"mfa": verified.factor}
+    if verified.passkey is not None:
+        details["passkey_id"] = str(verified.passkey.id)
     action = AuditAction.LOGIN
     if method.startswith("oauth:"):
         action = AuditAction.OAUTH_LOGIN

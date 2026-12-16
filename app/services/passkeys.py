@@ -13,6 +13,11 @@ browser's answer. Guarantees:
   by a look-alike domain;
 * user verification (PIN or biometric) is required, so a passkey sign-in is itself
   multi-factor (possession plus inherence/knowledge) and skips the TOTP step;
+* a passkey can also answer the *second* step after a password or OAuth sign-in on an
+  account with two-factor auth on (:meth:`PasskeyService.begin_second_factor`). That
+  ceremony is bound to the account, lists only its passkeys, and asks for user
+  verification without requiring it: the password was the knowledge factor, so a plain
+  security key (possession) is enough, as with a TOTP code;
 * a signature counter that fails to increase (a cloned authenticator) is refused and
   audited; synced passkeys that always report 0 are fine;
 * sign-in throttling is per source IP, so it can't be used to lock out an account.
@@ -45,6 +50,7 @@ from webauthn.helpers import (
 )
 from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
+    AuthenticationCredential,
     AuthenticatorSelectionCriteria,
     AuthenticatorTransport,
     PublicKeyCredentialDescriptor,
@@ -76,6 +82,14 @@ _KNOWN_TRANSPORTS = {t.value for t in AuthenticatorTransport}
 class Ceremony:
     ceremony_id: str
     public_key: dict[str, Any]  # PublicKeyCredential*OptionsJSON
+
+
+class PasskeyRejected(Exception):
+    """An assertion failed a check; ``reason`` goes into the audit row."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,24 +282,100 @@ class PasskeyService:
         user = await self.session.get(User, row.user_id)
         if user is None or not user.is_active:  # pragma: no branch - FK cascade
             await self._login_failed("inactive_user", user_id=row.user_id)
+        try:
+            self._check_assertion(
+                user, row, parsed, pending.challenge, require_user_verification=True
+            )
+        except PasskeyRejected as exc:
+            await self._login_failed(exc.reason, user_id=user.id)
+        await self.limiter.reset(self._ip_key(ip_address))
+        return user, row
+
+    # --- second factor ------------------------------------------------------------------
+    async def begin_second_factor(self, user: User) -> Ceremony:
+        """Options for ``navigator.credentials.get()`` answering the second sign-in step.
+
+        The caller has already checked the challenge token, so ``user`` is known: the
+        options list that account's passkeys (``allowCredentials``), so security keys
+        that are not discoverable work too, and the ceremony is bound to the account.
+        """
+        passkeys = await self.list_for(user)
+        if not passkeys:
+            raise Conflict("This account has no passkeys")
+        options = generate_authentication_options(
+            rp_id=self.settings.webauthn_rp_id,
+            timeout=self.settings.webauthn_challenge_ttl_seconds * 1000,
+            allow_credentials=[
+                PublicKeyCredentialDescriptor(
+                    id=p.credential_id,
+                    transports=[AuthenticatorTransport(t) for t in p.transports],
+                )
+                for p in passkeys
+            ],
+            user_verification=UserVerificationRequirement.PREFERRED,
+        )
+        ceremony_id = await self._store("mfa", options.challenge, user.id)
+        return Ceremony(ceremony_id, options_to_json_dict(options))
+
+    async def verify_second_factor(
+        self, user: User, ceremony_id: str, credential: dict[str, Any]
+    ) -> WebAuthnCredential:
+        """Check a second-step assertion for ``user``, whose row the caller has locked.
+
+        Raises :class:`PasskeyRejected`; the caller audits it as a failed second factor
+        and throttles attempts with the other second-factor guesses. The sign-count
+        update commits with the caller's login.
+        """
+        pending = await self._take("mfa", ceremony_id)
+        if pending is None or pending.user_id != user.id:
+            raise PasskeyRejected("unknown_ceremony")
+        try:
+            parsed = parse_authentication_credential_json(credential)
+        except WebAuthnException as exc:
+            raise PasskeyRejected("malformed_credential") from exc
+        row = await self.session.scalar(
+            select(WebAuthnCredential)
+            .where(
+                WebAuthnCredential.credential_id == parsed.raw_id,
+                WebAuthnCredential.user_id == user.id,  # another account's key: unknown
+            )
+            .with_for_update()
+        )
+        if row is None:
+            raise PasskeyRejected("unknown_credential")
+        self._check_assertion(user, row, parsed, pending.challenge, require_user_verification=False)
+        return row
+
+    # --- internals ----------------------------------------------------------------------
+    def _check_assertion(
+        self,
+        user: User,
+        row: WebAuthnCredential,
+        parsed: AuthenticationCredential,
+        challenge: bytes,
+        *,
+        require_user_verification: bool,
+    ) -> None:
+        """Verify the signature, origin, rp id and counter; on success move the stored
+        counter forward (staged in the session)."""
         user_handle = parsed.response.user_handle
         if user_handle is not None and user_handle != user.id.bytes:
-            await self._login_failed("user_handle_mismatch", user_id=user.id)
+            raise PasskeyRejected("user_handle_mismatch")
         try:
             verified = verify_authentication_response(
                 credential=parsed,
-                expected_challenge=pending.challenge,
+                expected_challenge=challenge,
                 expected_rp_id=self.settings.webauthn_rp_id,
                 expected_origin=self.settings.webauthn_origins,
                 credential_public_key=row.public_key,
                 # Checked below, after the signature, so only a genuine assertion can
                 # raise the cloned-authenticator alarm.
                 credential_current_sign_count=0,
-                require_user_verification=True,
+                require_user_verification=require_user_verification,
             )
         except WebAuthnException as exc:
             log.info("passkey_assertion_rejected", user_id=str(user.id), error=str(exc))
-            await self._login_failed("invalid_assertion", user_id=user.id)
+            raise PasskeyRejected("invalid_assertion") from exc
         new_count = verified.new_sign_count
         if (new_count > 0 or row.sign_count > 0) and new_count <= row.sign_count:
             log.warning(
@@ -295,14 +385,11 @@ class PasskeyService:
                 stored=row.sign_count,
                 received=new_count,
             )
-            await self._login_failed("sign_count_regressed", user_id=user.id)
+            raise PasskeyRejected("sign_count_regressed")
         row.sign_count = new_count
         row.backed_up = verified.credential_backed_up
         row.last_used_at = utcnow()
-        await self.limiter.reset(self._ip_key(ip_address))
-        return user, row
 
-    # --- internals ----------------------------------------------------------------------
     def _ip_key(self, ip_address: str | None) -> str:
         return f"passkey-login:ip:{ip_address or 'unknown'}"
 

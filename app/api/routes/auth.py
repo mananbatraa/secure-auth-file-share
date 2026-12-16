@@ -49,7 +49,11 @@ def _pair(tokens: IssuedTokens) -> TokenPair:
 
 
 def _challenge(challenge: Challenge) -> MfaChallenge:
-    return MfaChallenge(mfa_token=challenge.token, expires_in=challenge.expires_in)
+    return MfaChallenge(
+        mfa_token=challenge.token,
+        expires_in=challenge.expires_in,
+        methods=list(challenge.methods),
+    )
 
 
 @router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)

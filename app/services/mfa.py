@@ -7,6 +7,9 @@ it plus a TOTP or recovery code for the real token pair. Guarantees:
 * a TOTP code is accepted at most once (the last accepted time step is stored and
   checked under a row lock, so two concurrent requests with one code can't both win);
 * a recovery code is consumed by a single conditional UPDATE, so it works once;
+* a registered passkey can answer the second step instead of a code (phishing-proof,
+  one tap): ``/auth/mfa/passkey/options`` starts a WebAuthn ceremony bound to the
+  challenge's account, and its answer goes to ``/auth/mfa/verify`` like a code would;
 * a challenge token is single use (Redis ``SET NX`` on its id) and dies with
   ``token_version`` (logout-everywhere, password reset, admin action);
 * second-factor guesses are throttled per account, everywhere a code is accepted;
@@ -20,7 +23,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import structlog
 from redis.asyncio import Redis
@@ -46,9 +49,10 @@ from app.core.security import (
     utcnow,
     verify_password,
 )
-from app.models import RecoveryCode, User
+from app.models import RecoveryCode, User, WebAuthnCredential
 from app.services.audit import AuditAction, AuditLog, Outcome
 from app.services.auth import AuthService
+from app.services.passkeys import Ceremony, PasskeyRejected, PasskeyService
 from app.services.rate_limit import SlidingWindowLimiter
 
 log = structlog.get_logger(__name__)
@@ -64,13 +68,22 @@ class TotpEnrolment:
 class Challenge:
     token: str
     expires_in: int
+    # Second-step methods this account can use, in the order a client should offer them.
+    methods: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PasskeyAnswer:
+    ceremony_id: str
+    credential: dict[str, Any]  # the browser's PublicKeyCredential.toJSON()
 
 
 @dataclass(frozen=True, slots=True)
 class VerifiedChallenge:
     user: User
     claims: MfaChallengeClaims
-    factor: str  # "totp" or "recovery_code"
+    factor: str  # "totp", "recovery_code" or "passkey"
+    passkey: WebAuthnCredential | None = None
 
 
 def current_time() -> float:
@@ -103,8 +116,18 @@ class MfaService:
         self.limiter = limiter
         self.audit = audit
         self.clock = clock or current_time
+        self.passkeys = PasskeyService(session, settings, redis, limiter, audit)
 
     # --- status -------------------------------------------------------------------------
+    async def methods_for(self, user: User) -> tuple[str, ...]:
+        """The second-step methods ``user`` can sign in with (empty when 2FA is off)."""
+        if not user.mfa_enabled:
+            return ()
+        has_passkey = await self.session.scalar(
+            select(WebAuthnCredential.id).where(WebAuthnCredential.user_id == user.id).limit(1)
+        )
+        return ("passkey", "totp", "recovery_code") if has_passkey else ("totp", "recovery_code")
+
     async def recovery_codes_remaining(self, user: User) -> int:
         count = await self.session.scalar(
             select(func.count())
@@ -219,6 +242,7 @@ class MfaService:
         token, _ = create_mfa_challenge_token(
             self.settings, user_id=user.id, token_version=user.token_version, method=method
         )
+        methods = await self.methods_for(user)
         self.audit.record(
             AuditAction.MFA_CHALLENGE,
             actor_id=user.id,
@@ -227,15 +251,57 @@ class MfaService:
             method=method,
         )
         await self.session.commit()
-        return Challenge(token=token, expires_in=self.settings.mfa_challenge_ttl_seconds)
+        return Challenge(
+            token=token, expires_in=self.settings.mfa_challenge_ttl_seconds, methods=methods
+        )
+
+    async def begin_passkey_challenge(self, token: str) -> Ceremony:
+        """Start a WebAuthn ceremony that answers the challenge ``token``.
+
+        The token must still be good (same checks as :meth:`verify_challenge`), so these
+        options are no oracle for which accounts have passkeys. Starting ceremonies is
+        throttled per account separately from code guesses, so asking for options
+        doesn't eat into the user's attempts.
+        """
+        claims = decode_mfa_challenge_token(self.settings, token)
+        user = await self._challenge_user(claims, lock=False)
+        await self.limiter.enforce(
+            f"mfa-passkey-options:{user.id}",
+            limit=self.settings.mfa_max_attempts * 2,
+            window_seconds=self.settings.mfa_window_seconds,
+        )
+        return await self.passkeys.begin_second_factor(user)
 
     async def verify_challenge(
-        self, token: str, *, code: str | None, recovery_code: str | None
+        self,
+        token: str,
+        *,
+        code: str | None,
+        recovery_code: str | None,
+        passkey: PasskeyAnswer | None = None,
     ) -> VerifiedChallenge:
         """Check the challenge and the second factor. The caller issues the tokens and
         commits (its audit row and the consumed code commit together)."""
         claims = decode_mfa_challenge_token(self.settings, token)
-        user = await self.session.get(User, claims.user_id, with_for_update=True)
+        user = await self._challenge_user(claims, lock=True)
+        used_passkey: WebAuthnCredential | None = None
+        if passkey is not None and code is None and recovery_code is None:
+            used_passkey = await self._check_passkey(user, passkey)
+            factor = "passkey"
+        else:
+            factor = await self._check_factor(
+                user, code, recovery_code, context="login", passkey_sent=passkey is not None
+            )
+        # Consume the challenge last: a wrong code leaves it usable for another try.
+        if not await self._consume_challenge(claims):
+            await self.session.rollback()
+            raise InvalidMfaToken()
+        await self._reset_throttle(user)
+        return VerifiedChallenge(user=user, claims=claims, factor=factor, passkey=used_passkey)
+
+    # --- internals ----------------------------------------------------------------------
+    async def _challenge_user(self, claims: MfaChallengeClaims, *, lock: bool) -> User:
+        user = await self.session.get(User, claims.user_id, with_for_update=lock)
         if (
             user is None
             or not user.is_active
@@ -247,15 +313,17 @@ class MfaService:
         if await self._challenge_used(claims):
             await self.session.rollback()
             raise InvalidMfaToken()
-        factor = await self._check_factor(user, code, recovery_code, context="login")
-        # Consume the challenge last: a wrong code leaves it usable for another try.
-        if not await self._consume_challenge(claims):
-            await self.session.rollback()
-            raise InvalidMfaToken()
-        await self._reset_throttle(user)
-        return VerifiedChallenge(user=user, claims=claims, factor=factor)
+        return user
 
-    # --- internals ----------------------------------------------------------------------
+    async def _check_passkey(self, user: User, answer: PasskeyAnswer) -> WebAuthnCredential:
+        await self._throttle(user)
+        try:
+            return await self.passkeys.verify_second_factor(
+                user, answer.ceremony_id, answer.credential
+            )
+        except PasskeyRejected as exc:
+            await self._fail(user, f"passkey_{exc.reason}", "login")
+
     async def _lock(self, user: User) -> User:
         locked = await self.session.get(User, user.id, with_for_update=True, populate_existing=True)
         if locked is None:  # pragma: no cover - the caller just loaded this user
@@ -289,14 +357,24 @@ class MfaService:
         await self.limiter.reset(f"mfa:{user.id}")
 
     async def _check_factor(
-        self, user: User, code: str | None, recovery_code: str | None, *, context: str
+        self,
+        user: User,
+        code: str | None,
+        recovery_code: str | None,
+        *,
+        context: str,
+        passkey_sent: bool = False,
     ) -> str:
-        if code is not None and recovery_code is None:
+        if code is not None and recovery_code is None and not passkey_sent:
             await self._check_totp(user, code, context=context)
             return "totp"
-        if recovery_code is None or code is not None:
+        if recovery_code is None or code is not None or passkey_sent:
             await self.session.rollback()
-            raise ValidationFailed("Send exactly one of code or recovery_code")
+            raise ValidationFailed(
+                "Send exactly one of code, recovery_code or passkey"
+                if context == "login"
+                else "Send exactly one of code or recovery_code"
+            )
         await self._throttle(user)
         used = await self.session.scalar(
             update(RecoveryCode)
