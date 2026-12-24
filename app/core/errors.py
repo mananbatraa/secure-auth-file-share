@@ -154,3 +154,18 @@ class ServiceUnavailable(AppError):
 class OAuthError(AppError):
     status_code = 400
     code = "oauth_error"
+
+
+class OAuthDenied(OAuthError):
+    code = "access_denied"
+
+    def __init__(self) -> None:
+        super().__init__("The sign-in was declined at the provider")
+
+
+class InvalidOAuthCode(AppError):
+    status_code = 400
+    code = "invalid_oauth_code"
+
+    def __init__(self) -> None:
+        super().__init__("Invalid, used or expired sign-in code; sign in again")

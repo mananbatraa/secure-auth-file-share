@@ -56,6 +56,27 @@ def test_role_matrix(role: Role, permission: Permission, expected: bool) -> None
     assert has_permission(role, permission) is expected
 
 
+def test_oauth_frontend_redirect_uris_accept_https_and_localhost() -> None:
+    uris = ["https://app.example.com/oauth/done", "http://localhost:3000/oauth/done"]
+    assert Settings(oauth_frontend_redirect_uris=uris).oauth_frontend_redirect_uris == uris
+
+
+@pytest.mark.parametrize(
+    ("uri", "message"),
+    [
+        ("http://app.example.com/done", "must use https"),
+        ("javascript:alert(1)", "is not a web URL"),
+        ("https:///done", "is not a web URL"),
+        ("https://app.example.com@evil.io/done", "is not a web URL"),
+        ("https://app.example.com/done?next=/", "query or fragment"),
+        ("https://app.example.com/#/done", "query or fragment"),
+    ],
+)
+def test_oauth_frontend_redirect_uris_are_validated(uri: str, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        Settings(oauth_frontend_redirect_uris=[uri])
+
+
 def test_webauthn_accepts_https_origins_on_the_rp_domain_and_subdomains() -> None:
     s = Settings(
         webauthn_rp_id="example.com",

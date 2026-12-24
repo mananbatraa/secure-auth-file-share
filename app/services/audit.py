@@ -24,6 +24,7 @@ class AuditAction(StrEnum):
     LOGIN = "auth.login"
     LOGIN_THROTTLED = "auth.login_throttled"
     OAUTH_LOGIN = "auth.oauth_login"
+    OAUTH_FAILED = "auth.oauth_failed"
     REFRESH_REUSE = "auth.refresh_reuse_detected"
     LOGOUT = "auth.logout"
     LOGOUT_ALL = "auth.logout_all"

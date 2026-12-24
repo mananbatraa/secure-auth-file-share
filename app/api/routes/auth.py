@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Body, Query, Request, status
 from fastapi.responses import RedirectResponse, Response
 
-from app.api import session_cookies
+from app.api import oauth_cookies, session_cookies
 from app.api.deps import (
     AuthServiceDep,
     ClientDep,
@@ -16,13 +16,16 @@ from app.api.deps import (
     PasswordResetDep,
     ResourcesDep,
     SessionDep,
+    SettingsDep,
 )
-from app.core.errors import Conflict, RateLimited
+from app.core.errors import AppError, Conflict, OAuthDenied, OAuthError, RateLimited
 from app.core.security import hash_opaque_token
+from app.models import User
 from app.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
     MfaChallenge,
+    OAuthTokenRequest,
     PasswordResetConfirm,
     PasswordResetRequest,
     RefreshRequest,
@@ -32,8 +35,8 @@ from app.schemas.auth import (
     VerifyEmailRequest,
 )
 from app.services.audit import AuditAction, Outcome
-from app.services.auth import IssuedTokens, normalize_email
-from app.services.mfa import Challenge
+from app.services.auth import AuthService, ClientInfo, IssuedTokens, normalize_email
+from app.services.mfa import Challenge, MfaService
 from app.services.password_reset import deliver_quietly
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -227,28 +230,112 @@ async def change_password(
 
 
 @router.get("/oauth/{provider}/authorize", status_code=status.HTTP_302_FOUND)
-async def oauth_authorize(provider: str, oauth: OAuthServiceDep) -> RedirectResponse:
-    url = await oauth.authorization_url(provider)
-    return RedirectResponse(url, status_code=status.HTTP_302_FOUND)
+async def oauth_authorize(
+    provider: str,
+    oauth: OAuthServiceDep,
+    settings: SettingsDep,
+    redirect_uri: Annotated[str | None, Query(max_length=2048)] = None,
+    code_challenge: Annotated[str | None, Query(max_length=128)] = None,
+    code_challenge_method: Annotated[str | None, Query(max_length=16)] = None,
+    state: Annotated[str | None, Query(max_length=512)] = None,
+) -> RedirectResponse:
+    """Send the browser to the provider.
+
+    Without parameters the callback answers with JSON. A frontend passes ``redirect_uri``
+    (one of ``OAUTH_FRONTEND_REDIRECT_URIS``), a PKCE ``code_challenge`` with
+    ``code_challenge_method=S256``, and optionally its own ``state``; the browser then
+    comes back to that page with a one-time ``code`` for ``POST /auth/oauth/token``.
+    """
+    frontend = oauth.frontend_return(
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+        state=state,
+    )
+    start = await oauth.start(provider, frontend)
+    response = RedirectResponse(start.url, status_code=status.HTTP_302_FOUND)
+    oauth_cookies.bind(response, settings, state=start.state, binding=start.binding)
+    return response
 
 
-@router.get("/oauth/{provider}/callback", response_model=TokenPair | MfaChallenge)
+async def _oauth_sign_in(
+    user: User, provider: str, auth: AuthService, mfa: MfaService, client: ClientInfo
+) -> IssuedTokens | MfaChallenge:
+    if user.mfa_enabled:
+        # The provider vouches for the first factor only; the second one still applies.
+        return _challenge(await mfa.issue_challenge(user, method=f"oauth:{provider}"))
+    return await auth.complete_login(
+        user, client, action=AuditAction.OAUTH_LOGIN, details={"provider": provider}
+    )
+
+
+@router.get(
+    "/oauth/{provider}/callback",
+    response_model=TokenPair | MfaChallenge,
+    responses={302: {"description": "Back to the frontend, with `code` or `error`"}},
+)
 async def oauth_callback(
     provider: str,
-    code: Annotated[str, Query(min_length=1, max_length=2048)],
     state: Annotated[str, Query(min_length=1, max_length=256)],
     oauth: OAuthServiceDep,
     session: SessionDep,
     auth: AuthServiceDep,
     mfa: MfaServiceDep,
     client: ClientDep,
-) -> TokenPair | MfaChallenge:
-    identity = await oauth.exchange_code(provider, code, state)
-    user = await oauth.resolve_user(session, identity, auth.audit)
-    if user.mfa_enabled:
-        # The provider vouches for the first factor only; the TOTP still applies.
-        return _challenge(await mfa.issue_challenge(user, method=f"oauth:{identity.provider}"))
-    tokens = await auth.complete_login(
-        user, client, action=AuditAction.OAUTH_LOGIN, details={"provider": identity.provider}
+    settings: SettingsDep,
+    request: Request,
+    response: Response,
+    code: Annotated[str | None, Query(min_length=1, max_length=2048)] = None,
+    error: Annotated[str | None, Query(max_length=256)] = None,
+) -> TokenPair | MfaChallenge | RedirectResponse:
+    """Where the provider sends the browser back, with ``code`` or (declined) ``error``."""
+    pending = await oauth.consume_state(
+        provider, state, oauth_cookies.read(request, settings, state), auth.audit
     )
-    return _pair(tokens)
+    frontend = pending.frontend
+    try:
+        if code is None or error is not None:
+            raise (
+                OAuthDenied()
+                if error == "access_denied"
+                else OAuthError("The provider did not complete the sign-in")
+            )
+        identity = await oauth.exchange_code(provider, code, pending.verifier)
+        user = await oauth.resolve_user(session, identity, auth.audit)
+        if frontend is not None:
+            target = frontend.url(code=await oauth.issue_handoff(user, provider, frontend))
+    except AppError as exc:
+        if frontend is None:
+            raise
+        # A person is looking at this tab: show them the app, not a JSON error.
+        target = frontend.url(error=exc.code)
+    if frontend is not None:
+        redirect = RedirectResponse(target, status_code=status.HTTP_302_FOUND)
+        oauth_cookies.clear(redirect, settings, state)
+        return redirect
+    oauth_cookies.clear(response, settings, state)
+    result = await _oauth_sign_in(user, provider, auth, mfa, client)
+    return result if isinstance(result, MfaChallenge) else _pair(result)
+
+
+@router.post("/oauth/token", response_model=TokenPair | MfaChallenge)
+async def oauth_token(
+    body: OAuthTokenRequest,
+    oauth: OAuthServiceDep,
+    session: SessionDep,
+    auth: AuthServiceDep,
+    mfa: MfaServiceDep,
+    client: ClientDep,
+    settings: SettingsDep,
+    request: Request,
+    response: Response,
+) -> TokenPair | MfaChallenge:
+    """Exchange the code from the callback redirect. Same answers as ``/auth/login``,
+    including ``X-Token-Delivery: cookie`` and the two-factor challenge."""
+    user, provider = await oauth.redeem_handoff(session, body.code, body.code_verifier, auth.audit)
+    result = await _oauth_sign_in(user, provider, auth, mfa, client)
+    if isinstance(result, MfaChallenge):
+        return result
+    return session_cookies.deliver(
+        result, response, settings, cookie=session_cookies.wants_cookie(request)
+    )

@@ -33,7 +33,7 @@ async def test_link_redirects_to_working_presigned_url(
     client: httpx.AsyncClient, make_user: UserFactory
 ) -> None:
     _, _, link = await _setup(client, make_user, expires_in_seconds=3600)
-    assert str(link["url"]).startswith("http://testserver/s/")
+    assert str(link["url"]).startswith("https://testserver/s/")
     r = await client.get(f"/s/{link['token']}")  # anonymous
     assert r.status_code == 307
     assert r.headers["cache-control"] == "no-store"

@@ -141,7 +141,12 @@ class Settings(BaseSettings):
 
     # --- OAuth --------------------------------------------------------------------------
     oauth_redirect_base_url: str = "http://localhost:8000"
-    oauth_state_ttl_seconds: int = 600
+    oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    # Frontend pages the callback may send a browser back to with a one-time code, matched
+    # exactly. Empty: the callback only ever answers with JSON.
+    oauth_frontend_redirect_uris: list[str] = Field(default_factory=list)
+    # How long the frontend has to exchange that code at POST /auth/oauth/token.
+    oauth_handoff_ttl_seconds: int = Field(default=60, ge=10, le=600)
     github_client_id: str | None = None
     github_client_secret: SecretStr | None = None
     google_client_id: str | None = None
@@ -178,9 +183,22 @@ class Settings(BaseSettings):
             if len(raw) != 32:
                 raise ValueError("MFA_ENCRYPTION_KEY must decode to 32 bytes")
         self._check_webauthn()
+        self._check_oauth_frontends()
         if self.download_url_default_ttl_seconds > self.download_url_max_ttl_seconds:
             raise ValueError("DOWNLOAD_URL_DEFAULT_TTL_SECONDS exceeds the max TTL")
         return self
+
+    def _check_oauth_frontends(self) -> None:
+        for uri in self.oauth_frontend_redirect_uris:
+            parts = urlsplit(uri)
+            if parts.scheme not in ("https", "http") or not parts.hostname or "@" in parts.netloc:
+                raise ValueError(f"OAUTH_FRONTEND_REDIRECT_URIS entry {uri!r} is not a web URL")
+            if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1"):
+                raise ValueError(f"OAUTH_FRONTEND_REDIRECT_URIS entry {uri!r} must use https")
+            if parts.query or "#" in uri:
+                raise ValueError(
+                    f"OAUTH_FRONTEND_REDIRECT_URIS entry {uri!r} must not have a query or fragment"
+                )
 
     def _check_webauthn(self) -> None:
         rp_id = self.webauthn_rp_id

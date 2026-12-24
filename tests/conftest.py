@@ -101,6 +101,7 @@ def settings(s3_endpoint: str) -> Settings:
         google_client_id="google-client",
         google_client_secret="google-secret",
         oauth_redirect_base_url="http://testserver",
+        oauth_frontend_redirect_uris=["https://app.example.com/oauth/done"],
     )
 
 
@@ -205,7 +206,7 @@ async def session(resources: Resources) -> AsyncIterator[AsyncSession]:
 async def client(resources: Resources) -> AsyncIterator[httpx.AsyncClient]:
     app = create_app(resources=resources)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as c:
         yield c
 
 

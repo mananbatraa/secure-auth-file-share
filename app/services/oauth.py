@@ -1,30 +1,47 @@
 """OAuth 2.0 authorization-code login (GitHub, Google) with state + PKCE.
 
 State and the PKCE verifier live in Redis for a few minutes and are consumed with GETDEL,
-so a callback can be completed exactly once.
+so a callback can be completed exactly once, and only by the browser that started the
+sign-in (see :mod:`app.api.oauth_cookies`).
+
+A frontend can have the browser sent back to one of its pages. Tokens never travel in that
+URL: the page gets a one-time code and trades it at ``POST /auth/oauth/token``, proving
+with its own PKCE verifier that it is the page that started the sign-in. A code that leaks
+through history, logs or a shared link is useless without the verifier.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
-from dataclasses import dataclass
+import re
+import uuid
+from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 import structlog
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.errors import NotFound, OAuthError, PermissionDenied
-from app.core.security import new_opaque_token, utcnow
+from app.core.errors import (
+    InvalidOAuthCode,
+    NotFound,
+    OAuthError,
+    PermissionDenied,
+    ServiceUnavailable,
+    ValidationFailed,
+)
+from app.core.security import hash_opaque_token, new_opaque_token, utcnow
 from app.models import OAuthAccount, RefreshToken, User
-from app.services.audit import AuditAction, AuditLog
+from app.services.audit import AuditAction, AuditLog, Outcome
 from app.services.auth import normalize_email
 from app.services.mfa import clear_mfa
 
@@ -63,6 +80,38 @@ class OAuthIdentity:
     email_verified: bool
 
 
+@dataclass(frozen=True, slots=True)
+class FrontendReturn:
+    """Where the browser goes after the callback, as asked for at ``/authorize``."""
+
+    redirect_uri: str
+    code_challenge: str
+    state: str | None = None  # the frontend's own value, echoed back
+
+    def url(self, **params: str) -> str:
+        if self.state is not None:
+            params["state"] = self.state
+        return f"{self.redirect_uri}?{urlencode(params)}"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationStart:
+    url: str
+    state: str
+    binding: str  # secret for the browser's cookie
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSignIn:
+    """A sign-in taken out of Redis by its callback; it can't be taken twice."""
+
+    verifier: str
+    frontend: FrontendReturn | None
+
+
+_S256_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
 def _pkce_challenge(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode()).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
@@ -88,14 +137,47 @@ class OAuthService:
         base = self.settings.oauth_redirect_base_url.rstrip("/")
         return f"{base}/auth/oauth/{provider}/callback"
 
-    async def authorization_url(self, provider: str) -> str:
+    def frontend_return(
+        self,
+        *,
+        redirect_uri: str | None,
+        code_challenge: str | None,
+        code_challenge_method: str | None,
+        state: str | None,
+    ) -> FrontendReturn | None:
+        """Validate what a frontend asked for. ``None``: answer the callback with JSON.
+
+        The page must be listed exactly in ``OAUTH_FRONTEND_REDIRECT_URIS``; prefix or
+        host matching is how open redirects and code leaks happen.
+        """
+        if redirect_uri is None:
+            if code_challenge is not None or code_challenge_method is not None or state is not None:
+                raise ValidationFailed("code_challenge and state need a redirect_uri")
+            return None
+        if redirect_uri not in self.settings.oauth_frontend_redirect_uris:
+            raise ValidationFailed("redirect_uri is not allowed")
+        if code_challenge is None or not _S256_CHALLENGE.fullmatch(code_challenge):
+            raise ValidationFailed("code_challenge must be a base64url SHA-256 digest")
+        if code_challenge_method != "S256":
+            raise ValidationFailed("code_challenge_method must be S256")
+        return FrontendReturn(redirect_uri, code_challenge, state)
+
+    async def start(
+        self, provider: str, frontend: FrontendReturn | None = None
+    ) -> AuthorizationStart:
         cfg, client_id, _ = self._credentials(provider)
         state = new_opaque_token(24)
         verifier = new_opaque_token(48)
-        await self.redis.set(
+        binding = new_opaque_token(24)
+        await self._put(
             f"oauth:state:{state}",
-            json.dumps({"provider": provider, "verifier": verifier}),
-            ex=self.settings.oauth_state_ttl_seconds,
+            {
+                "provider": provider,
+                "verifier": verifier,
+                "binding": hash_opaque_token(binding),
+                "frontend": asdict(frontend) if frontend else None,
+            },
+            ttl=self.settings.oauth_state_ttl_seconds,
         )
         params = {
             "client_id": client_id,
@@ -108,19 +190,91 @@ class OAuthService:
         }
         if provider == "google":
             params["prompt"] = "select_account"
-        return f"{cfg.authorize_url}?{urlencode(params)}"
+        return AuthorizationStart(f"{cfg.authorize_url}?{urlencode(params)}", state, binding)
 
-    async def _consume_state(self, provider: str, state: str) -> str:
-        raw = await self.redis.getdel(f"oauth:state:{state}")
+    async def _put(self, key: str, value: dict[str, Any], *, ttl: int) -> None:
+        try:
+            await self.redis.set(key, json.dumps(value), ex=ttl)
+        except RedisError as exc:
+            raise ServiceUnavailable("OAuth sign-in temporarily unavailable") from exc
+
+    async def _take(self, key: str) -> dict[str, Any] | None:
+        """Read and delete in one step, so concurrent callers can't both get it."""
+        try:
+            raw = await self.redis.getdel(key)
+        except RedisError as exc:
+            raise ServiceUnavailable("OAuth sign-in temporarily unavailable") from exc
         if raw is None:
-            raise OAuthError("Invalid or expired OAuth state")
-        data = json.loads(raw)
-        if data.get("provider") != provider:
-            raise OAuthError("OAuth state does not match provider")
-        return str(data["verifier"])
+            return None
+        data: dict[str, Any] = json.loads(raw)
+        return data
 
-    async def exchange_code(self, provider: str, code: str, state: str) -> OAuthIdentity:
-        verifier = await self._consume_state(provider, state)
+    async def consume_state(
+        self, provider: str, state: str, binding: str | None, audit: AuditLog
+    ) -> PendingSignIn:
+        """Take the pending sign-in, if this is the browser that started it.
+
+        Failures raise (a plain 400) and never redirect: until this passes, the request
+        is not known to belong to the page named in the stored sign-in.
+        """
+        data = await self._take(f"oauth:state:{state}")
+        if data is None:
+            raise OAuthError("Invalid or expired OAuth state")
+        if data["provider"] != provider:
+            raise OAuthError("OAuth state does not match provider")
+        if not hmac.compare_digest(hash_opaque_token(binding or ""), data.get("binding", "")):
+            await audit.record_now(
+                AuditAction.OAUTH_FAILED,
+                outcome=Outcome.FAILURE,
+                provider=provider,
+                reason="browser_mismatch",
+            )
+            raise OAuthError("This sign-in was started in a different browser; start again")
+        frontend = data["frontend"]
+        return PendingSignIn(data["verifier"], FrontendReturn(**frontend) if frontend else None)
+
+    async def issue_handoff(self, user: User, provider: str, frontend: FrontendReturn) -> str:
+        """A one-time code standing for "this user just signed in with this provider"."""
+        code = new_opaque_token(32)
+        await self._put(
+            f"oauth:handoff:{hash_opaque_token(code)}",
+            {
+                "user_id": str(user.id),
+                "token_version": user.token_version,
+                "provider": provider,
+                "code_challenge": frontend.code_challenge,
+            },
+            ttl=self.settings.oauth_handoff_ttl_seconds,
+        )
+        return code
+
+    async def redeem_handoff(
+        self, session: AsyncSession, code: str, code_verifier: str, audit: AuditLog
+    ) -> tuple[User, str]:
+        """Return ``(user, provider)``. Any attempt uses the code up, right or wrong."""
+        data = await self._take(f"oauth:handoff:{hash_opaque_token(code)}")
+        if data is None:
+            raise InvalidOAuthCode()
+        user = await session.get(User, uuid.UUID(data["user_id"]))
+        reason = None
+        if not hmac.compare_digest(_pkce_challenge(code_verifier), data["code_challenge"]):
+            reason = "bad_code_verifier"
+        elif user is None or not user.is_active or user.token_version != data["token_version"]:
+            # Deactivated, or signed out everywhere, since the callback.
+            reason = "stale_sign_in"
+        if user is None or reason is not None:
+            await audit.record_now(
+                AuditAction.OAUTH_FAILED,
+                outcome=Outcome.FAILURE,
+                target_type="user",
+                target_id=data["user_id"],
+                provider=data["provider"],
+                reason=reason,
+            )
+            raise InvalidOAuthCode()
+        return user, str(data["provider"])
+
+    async def exchange_code(self, provider: str, code: str, verifier: str) -> OAuthIdentity:
         cfg, client_id, client_secret = self._credentials(provider)
         try:
             resp = await self.http.post(
@@ -145,6 +299,9 @@ class OAuthService:
         except httpx.HTTPError as exc:
             log.warning("oauth_provider_error", provider=provider, error=str(exc))
             raise OAuthError("OAuth provider request failed") from exc
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            log.warning("oauth_provider_bad_response", provider=provider, error=repr(exc))
+            raise OAuthError("OAuth provider sent an unexpected response") from exc
 
     async def _get_json(self, url: str, token: str) -> Any:
         resp = await self.http.get(

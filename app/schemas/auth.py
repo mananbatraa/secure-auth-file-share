@@ -50,6 +50,14 @@ class MfaChallenge(BaseModel):
     methods: list[Literal["passkey", "totp", "recovery_code"]] = ["totp", "recovery_code"]
 
 
+class OAuthTokenRequest(BaseModel):
+    """The one-time code from the callback redirect, plus the PKCE verifier behind the
+    ``code_challenge`` the page sent to ``/authorize`` (RFC 7636 syntax)."""
+
+    code: str = Field(min_length=16, max_length=256)
+    code_verifier: str = Field(pattern=r"^[A-Za-z0-9._~-]{43,128}$")
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
