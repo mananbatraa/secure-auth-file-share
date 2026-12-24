@@ -83,9 +83,18 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 - `tests/api/test_mfa_passkey.py`: 18 tests (another account's key, cross-account and passwordless ceremonies, replay, phishing origin, forged signature, cloned counter, throttle, cookie delivery, OAuth path).
 - Ideas next: passkey-only 2FA (no TOTP needed, recovery codes issued on opt-in); allow a passkey for disable/regenerate; "new sign-in" email for an unseen device.
 
+## Improvement (Dec 24, 2026): OAuth for browser apps
+
+- **Login CSRF fixed**: `state` was not tied to a browser, so a victim opening an attacker's callback link was signed in to the attacker's account. `/authorize` now sets a per-sign-in `__Host-safs_oauth_*` cookie (`app/api/oauth_cookies.py`, SameSite=Lax) and stores its hash with the state; `OAuthService.consume_state` checks it. Audit: `auth.oauth_failed` (`browser_mismatch`, `bad_code_verifier`, `stale_sign_in`).
+- **Frontend handoff**: `/authorize?redirect_uri&code_challenge&code_challenge_method=S256&state` (exact allowlist `OAUTH_FRONTEND_REDIRECT_URIS`, validated at startup), callback redirects with a one-time code or `error`, `POST /auth/oauth/token {code, code_verifier}` answers like `/auth/login` (cookie delivery, 2FA challenge). Codes: Redis, hashed key, 60 s, `GETDEL`, bound to `token_version`. JSON callback unchanged when no `redirect_uri` is sent.
+- Provider `?error=` callbacks used to be a 422; malformed provider replies used to be a 500; a Redis outage is now a 503.
+- `tests/api/test_oauth_handoff.py` (36 tests) + 7 config cases. The shared `client` fixture now runs on https so Secure cookies behave as in a browser. Also checked in real Chromium with a fake provider on another site (sign-in, decline, attack link).
+- Sign-ins in flight during the deploy have to be restarted (their state has no cookie).
+- Ideas next: "new sign-in" email for an unseen device; passkey-only 2FA with recovery codes on opt-in.
+
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 415 passed locally + 2 that need a real Redis (CI runs them) (334 at the end of the slot, 49 added with passkeys, 16 with sessions, 18 with passkey 2FA), 0 failed; CI runs all 417 at 99% line+branch coverage (green on 964a79c).
+- **ALL TESTS PASSING**: 460 passed, 0 failed, 99% line+branch coverage (334 at the end of the slot, then 49 with passkeys, 16 with sessions, 18 with passkey 2FA, 43 with OAuth for browser apps). Two of them need a real Redis (`TEST_REDIS_URL`).
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.
@@ -94,9 +103,8 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 
 This slot ended Nov 21 (Phoenix). Scheduled runs move on to the next project; nothing more is planned here. Ideas if Manan comes back to it:
 
-1. OAuth callback: hand off to a frontend with a one-time code (cookie delivery and the 2FA challenge via redirect instead of JSON).
-2. WebAuthn/passkeys as a phishing-resistant second factor.
-3. A small React frontend or a deployed demo.
+1. "New sign-in" email for a device that hasn't been seen before.
+2. A small React frontend or a deployed demo.
 
 ## Local test setup used in the sandbox
 

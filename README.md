@@ -7,7 +7,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **JWT access tokens** (short-lived) plus **opaque refresh tokens with rotation and reuse detection**. Replaying a rotated refresh token revokes the whole session family.
 - **Instant revocation**: "log out everywhere", password changes, role changes and deactivation invalidate outstanding access tokens immediately, without a token blocklist.
 - **Device (session) management**: list your signed-in devices (first sign-in, last refresh, IP, user agent, which one is "this device"), sign one out, or sign out everywhere else. Access tokens carry their session id, so ending a session (or logging out, or a detected refresh-token replay) kills that session's access tokens at once, not 15 minutes later. Admins can see and end a user's sessions too.
-- **OAuth login** with GitHub and Google (authorization code + `state` + PKCE), linking accounts by *verified* email only.
+- **OAuth login** with GitHub and Google (authorization code + `state` + PKCE), linking accounts by *verified* email only. Each sign-in is **tied to the browser that started it** (no login CSRF), and a frontend gets its tokens through a **one-time code bound to its own PKCE challenge**, never in a URL.
 - **Email verification** for password sign-ups: signed, expiring links bound to the address; unverified accounts can sign in and read what is shared with them but can't upload or share. Signing in with OAuth over an unverified squatted account strips its password and sessions (pre-account-takeover defense).
 - **Password reset by email** that doesn't reveal which addresses have accounts, with single-use links bound to the current password and a sign-out everywhere on success.
 - **Browser sessions without exposing the refresh token**: opt in to an HttpOnly, SameSite=Strict refresh cookie, protected by a signed double-submit CSRF token.
@@ -19,7 +19,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **417 tests at 99% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **460 tests at 99% coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
@@ -31,7 +31,7 @@ flowchart LR
     B[Anyone with a link] -->|GET /s/token| API
     API -->|307 to presigned URL| B
     API --> PG[(Postgres<br/>users, refresh_tokens, files,<br/>grants, links, upload_intents,<br/>audit_events)]
-    API --> R[(Redis<br/>rate limits, OAuth state)]
+    API --> R[(Redis<br/>rate limits, OAuth state<br/>and one-time codes)]
     API -->|upload / delete| S3
     API -->|code exchange| OP[GitHub / Google OAuth]
     API -->|verification links| M[SMTP / Mailpit]
@@ -167,6 +167,75 @@ sequenceDiagram
 ```
 
 `/auth/refresh` and `/auth/logout` take the token from the JSON body if present (API clients, unchanged) and otherwise from the cookie, in which case the `X-CSRF-Token` header must equal an HMAC of that refresh token under the server key. SameSite=Strict already stops cross-site sends; the CSRF token is the second layer. Because it is derived from the refresh token, it rotates with it, needs no storage, and cannot be forged by someone who can only plant cookies (a sibling subdomain, for example), which a plain double-submit cookie would allow. Reuse detection works exactly as for body tokens. CORS is configured with credentials, so `CORS_ORIGINS` must list explicit origins; `*` is refused at startup, as is `COOKIE_SECURE=false` in production.
+
+### OAuth from a browser app
+
+The provider sends the *browser* back to the API's callback, but the tokens belong in the frontend. Putting them in the redirect URL would leave them in history and logs, so the page gets a one-time code instead:
+
+```mermaid
+sequenceDiagram
+    participant F as Frontend page
+    participant S as API
+    participant P as GitHub / Google
+    F->>F: random verifier + state, kept in sessionStorage
+    F->>S: GET /auth/oauth/github/authorize?redirect_uri&code_challenge&state
+    S-->>P: 302, plus an HttpOnly cookie tying this sign-in to this browser
+    P-->>S: 302 callback?code&state (cookie comes along)
+    S->>S: state unused? cookie matches? exchange code, find or link the user
+    S-->>F: 302 redirect_uri?code=ONE_TIME&state
+    F->>S: POST /auth/oauth/token {code, code_verifier}
+    S-->>F: tokens (or cookies), or the 2FA challenge
+```
+
+- **The callback only works in the browser that started the sign-in.** `state` alone proves that *someone* started one. An attacker could approve with their own GitHub account, stop before the callback, and send a victim that link; the victim would be signed in to the attacker's account and upload files into it (login CSRF). `/authorize` therefore sets a random `__Host-` cookie (HttpOnly, SameSite=Lax) whose hash is stored with the state. A mismatch is a `400`, burns the state and is audited as `auth.oauth_failed` with `reason: browser_mismatch`. Cookies are per sign-in, so two tabs don't interfere.
+- **The code is worthless on its own.** It is single use, lives 60 s (`OAUTH_HANDOFF_TTL_SECONDS`), is stored hashed, and needs the verifier that never left the page's `sessionStorage`. One wrong verifier burns it. Deactivating the account or signing out everywhere in between kills it too.
+- **`redirect_uri` is matched exactly** against `OAUTH_FRONTEND_REDIRECT_URIS`, and refused before any redirect happens.
+- **Failures come back to the page** as `?error=access_denied` (declined at the provider), `oauth_error` or `permission_denied` (disabled account), not as raw JSON in the user's tab. A callback that fails the state or browser check is never forwarded.
+
+Without `redirect_uri`, the callback answers with JSON as before.
+
+<details>
+<summary>Frontend code (no library needed)</summary>
+
+```js
+const API = "http://localhost:8000";
+const b64url = (bytes) =>
+  btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const random = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
+
+async function signIn(provider) {
+  const verifier = random(), state = random();
+  sessionStorage.setItem("oauth", JSON.stringify({ verifier, state }));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  location.href = `${API}/auth/oauth/${provider}/authorize?` + new URLSearchParams({
+    redirect_uri: `${location.origin}/oauth/done`,
+    code_challenge: b64url(new Uint8Array(digest)),
+    code_challenge_method: "S256",
+    state,
+  });
+}
+
+// On /oauth/done
+async function finish() {
+  const params = new URLSearchParams(location.search);
+  const saved = JSON.parse(sessionStorage.getItem("oauth") ?? "null");
+  sessionStorage.removeItem("oauth");
+  history.replaceState(null, "", location.pathname);
+  if (!saved || params.get("state") !== saved.state) throw new Error("not started here");
+  if (params.has("error")) throw new Error(params.get("error"));
+  const res = await fetch(`${API}/auth/oauth/token`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", "X-Token-Delivery": "cookie" },
+    body: JSON.stringify({ code: params.get("code"), code_verifier: saved.verifier }),
+  });
+  return res.json(); // tokens, or {mfa_required, mfa_token} as from /auth/login
+}
+```
+
+Set `CORS_ORIGINS` to the frontend's origin as well.
+
+</details>
 
 ### Two-factor authentication (TOTP)
 
@@ -333,7 +402,7 @@ uv run uvicorn app.main:app_factory --factory --reload
 ```bash
 docker compose up -d postgres redis
 createdb -h localhost -U postgres fileshare_test   # once
-uv run pytest --cov=app        # 417 tests
+uv run pytest --cov=app        # 460 tests
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
@@ -371,8 +440,9 @@ REDIS_URL=redis://localhost:6379/5 loadtest/run.sh
 | DELETE | `/auth/sessions/{id}` | owner | signs that device out now (refresh and access tokens); `404` if not yours |
 | POST | `/auth/sessions/revoke-others` | user | signs out every other device; returns `{"revoked": n}` |
 | POST | `/auth/change-password` | user | also logs out everywhere |
-| GET | `/auth/oauth/{github,google}/authorize` | anyone | 302 to provider |
-| GET | `/auth/oauth/{provider}/callback` | provider | returns a token pair, or an MFA challenge |
+| GET | `/auth/oauth/{github,google}/authorize` | anyone | 302 to provider; optional `redirect_uri`, `code_challenge`, `code_challenge_method=S256`, `state` for a frontend; `422` if not allowed |
+| GET | `/auth/oauth/{provider}/callback` | the browser that started it | 302 to the frontend with `code` or `error`; without a `redirect_uri`, returns a token pair or an MFA challenge |
+| POST | `/auth/oauth/token` | frontend with a code | `{"code", "code_verifier"}`; same answers as `/auth/login`, cookie delivery included; `400 invalid_oauth_code` |
 | GET | `/auth/mfa` | user | `{enabled, pending, recovery_codes_remaining, methods}` |
 | POST | `/auth/mfa/totp/setup` | verified user | `{"password"}` (omit for OAuth-only accounts); returns `secret` + `otpauth_uri`; `409` if already on |
 | POST | `/auth/mfa/totp/enable` | user | `{"code"}`; returns 10 recovery codes once |
@@ -415,7 +485,7 @@ Errors share one shape: `{"error": {"code": "permission_denied", "message": "...
 - **Downloads are always `Content-Disposition: attachment`.** An uploaded HTML or SVG file can't render as a page, so it can't run script. Storage keys are server-generated (`files/{owner}/{uuid}`), and user filenames are only display metadata.
 - **Atomic download caps.** Redeeming a share link is a single conditional `UPDATE … WHERE download_count < max_downloads RETURNING`. Twelve concurrent hits on a 3-download link give exactly three redirects (there is a test for this), and the load test holds a 25-download link to exactly 25 out of 200 concurrent hits.
 - **Argon2id** password hashing. Unknown emails still run a dummy verification, so response time doesn't reveal which accounts exist.
-- **PKCE on OAuth** even for confidential clients, plus single-use `state` stored in Redis (`GETDEL`) and bound to the provider. Accounts are linked by email only when the provider says that email is verified; otherwise an attacker could take over an existing account.
+- **PKCE on OAuth** even for confidential clients, plus single-use `state` stored in Redis (`GETDEL`), bound to the provider and to the browser that started the sign-in. Accounts are linked by email only when the provider says that email is verified; otherwise an attacker could take over an existing account.
 - **Verify uploads after the fact.** A presigned POST policy is only as good as the storage backend that enforces it (moto, for one, ignores it). The confirm step checks size, content type and checksum against the stored object, so a client can't swap in different bytes, even against a lax backend.
 - **Audit ids are a Postgres identity, not UUIDs.** `created_at` is the transaction start time, so events inside one transaction tie; a monotonically increasing id gives a total order and a cheap keyset cursor. Retention would be done by a privileged role (or by partitioning by month and dropping old partitions), never by the app's own credentials.
 - **Verification gates writes, not sign-in.** Blocking login until verification makes typos unrecoverable and pushes people to re-register; gating uploads and sharing is what actually stops an unverified address from being used to distribute files. The link targets a frontend page that POSTs the token, so mail scanners that prefetch links can't verify anything by a GET.
