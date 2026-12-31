@@ -20,6 +20,7 @@ from app.models import (
     AccessLevel,
     AuditEvent,
     FilePermission,
+    KnownDevice,
     RefreshToken,
     ShareLink,
     StoredFile,
@@ -325,6 +326,28 @@ async def test_object_delete_failures_do_not_stop_the_sweep(
     assert await count(resources, UploadIntent) == 0
 
 
+async def test_devices_not_seen_for_the_ttl_are_removed(resources: Resources) -> None:
+    now = utcnow()
+    async with resources.sessionmaker() as s:
+        owner = await new_user(s)
+        stale, live = [
+            KnownDevice(
+                user_id=owner.id,
+                token_hash=hash_opaque_token(uuid.uuid4().hex),
+                session_id=uuid.uuid4(),
+                last_seen_at=seen,
+            )
+            for seen in (now - 181 * DAY, now - 179 * DAY)
+        ]
+        s.add_all([stale, live])
+        await s.commit()
+
+    assert (await service(resources).run_once(dry_run=True)).known_devices == 1
+    assert (await service(resources).run_once()).known_devices == 1
+    async with resources.sessionmaker() as s:
+        assert list(await s.scalars(select(KnownDevice.id))) == [live.id]
+
+
 async def test_dry_run_counts_without_deleting_or_auditing(resources: Resources) -> None:
     now = utcnow()
     async with resources.sessionmaker() as s:
@@ -350,6 +373,7 @@ async def test_dry_run_counts_without_deleting_or_auditing(resources: Resources)
         "refresh_tokens": 1,
         "file_grants": 1,
         "share_links": 1,
+        "known_devices": 0,
     }
     for model in (UploadIntent, RefreshToken, ShareLink, FilePermission):
         assert await count(resources, model) == 1

@@ -53,10 +53,12 @@ async def revoke_other_sessions(
 
 @router.delete("/auth/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def revoke_my_session(
-    session_id: uuid.UUID, user: CurrentUser, auth: AuthServiceDep
+    session_id: uuid.UUID, user: CurrentUser, claims: AccessClaimsDep, auth: AuthServiceDep
 ) -> Response:
     """Sign one device out (this one included: that is a logout by access token)."""
-    await auth.revoke_session(user.id, session_id, actor_id=user.id)
+    await auth.revoke_session(
+        user.id, session_id, actor_id=user.id, forget_device=session_id != claims.session_id
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

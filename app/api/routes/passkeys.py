@@ -9,12 +9,12 @@ from fastapi.responses import Response
 
 from app.api import session_cookies
 from app.api.deps import (
-    AuthServiceDep,
     ClientDep,
     CurrentUser,
     PasskeyServiceDep,
     SettingsDep,
 )
+from app.api.sign_in import SignInDep
 from app.schemas.auth import (
     PasskeyCeremony,
     PasskeyLoginRequest,
@@ -83,7 +83,7 @@ async def login_options(passkeys: PasskeyServiceDep, client: ClientDep) -> Passk
 async def login_with_passkey(
     body: PasskeyLoginRequest,
     passkeys: PasskeyServiceDep,
-    auth: AuthServiceDep,
+    sign_in: SignInDep,
     client: ClientDep,
     settings: SettingsDep,
     request: Request,
@@ -97,8 +97,8 @@ async def login_with_passkey(
     user, passkey = await passkeys.finish_login(
         body.ceremony_id, body.credential, client.ip_address
     )
-    tokens = await auth.complete_login(
-        user, client, details={"method": "passkey", "passkey_id": str(passkey.id)}
+    tokens = await sign_in.complete(
+        user, details={"method": "passkey", "passkey_id": str(passkey.id)}
     )
     return session_cookies.deliver(
         tokens, response, settings, cookie=session_cookies.wants_cookie(request)

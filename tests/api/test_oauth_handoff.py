@@ -155,7 +155,9 @@ async def test_two_tabs_can_sign_in_at_the_same_time(client: httpx.AsyncClient) 
     first, second = await authorize(client), await authorize(client)
     assert (await callback(client, first)).status_code == 200
     assert (await callback(client, second)).status_code == 200
-    assert not list(client.cookies.jar)  # each callback cleaned up its cookie
+    # Each callback cleaned up its cookie; only the browser's device cookie stays.
+    [left] = client.cookies.jar
+    assert left.name.startswith("__Host-safs_device_")
 
 
 # --- /authorize parameters ----------------------------------------------------------------

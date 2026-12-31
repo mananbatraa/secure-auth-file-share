@@ -78,6 +78,16 @@ class SmtpMailer:
         await run_in_threadpool(self._send_sync, mail)
 
 
+async def deliver_quietly(
+    mailer: Mailer, mail: Mail, *, failure_event: str = "password_reset_email_failed"
+) -> None:
+    """Background-task sender: a mail outage is logged, never surfaced to the requester."""
+    try:
+        await mailer.send(mail)
+    except Exception:
+        log.exception(failure_event)
+
+
 def build_mailer(settings: Settings) -> Mailer:
     if settings.smtp_host:
         return SmtpMailer(settings)

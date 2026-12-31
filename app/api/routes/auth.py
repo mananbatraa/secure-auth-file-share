@@ -18,6 +18,7 @@ from app.api.deps import (
     SessionDep,
     SettingsDep,
 )
+from app.api.sign_in import SignIn, SignInDep
 from app.core.errors import AppError, Conflict, OAuthDenied, OAuthError, RateLimited
 from app.core.security import hash_opaque_token
 from app.models import User
@@ -35,9 +36,9 @@ from app.schemas.auth import (
     VerifyEmailRequest,
 )
 from app.services.audit import AuditAction, Outcome
-from app.services.auth import AuthService, ClientInfo, IssuedTokens, normalize_email
+from app.services.auth import IssuedTokens, normalize_email
+from app.services.mailer import deliver_quietly
 from app.services.mfa import Challenge, MfaService
-from app.services.password_reset import deliver_quietly
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -133,6 +134,7 @@ async def login(
     body: LoginRequest,
     auth: AuthServiceDep,
     mfa: MfaServiceDep,
+    sign_in: SignInDep,
     client: ClientDep,
     resources: ResourcesDep,
     request: Request,
@@ -170,7 +172,7 @@ async def login(
     await limiter.reset(email_key)
     if user.mfa_enabled:
         return _challenge(await mfa.issue_challenge(user, method="password"))
-    tokens = await auth.complete_login(user, client)
+    tokens = await sign_in.complete(user)
     return session_cookies.deliver(
         tokens, response, settings, cookie=session_cookies.wants_cookie(request)
     )
@@ -259,13 +261,13 @@ async def oauth_authorize(
 
 
 async def _oauth_sign_in(
-    user: User, provider: str, auth: AuthService, mfa: MfaService, client: ClientInfo
+    user: User, provider: str, mfa: MfaService, sign_in: SignIn
 ) -> IssuedTokens | MfaChallenge:
     if user.mfa_enabled:
         # The provider vouches for the first factor only; the second one still applies.
         return _challenge(await mfa.issue_challenge(user, method=f"oauth:{provider}"))
-    return await auth.complete_login(
-        user, client, action=AuditAction.OAUTH_LOGIN, details={"provider": provider}
+    return await sign_in.complete(
+        user, action=AuditAction.OAUTH_LOGIN, details={"provider": provider}
     )
 
 
@@ -281,7 +283,7 @@ async def oauth_callback(
     session: SessionDep,
     auth: AuthServiceDep,
     mfa: MfaServiceDep,
-    client: ClientDep,
+    sign_in: SignInDep,
     settings: SettingsDep,
     request: Request,
     response: Response,
@@ -314,7 +316,7 @@ async def oauth_callback(
         oauth_cookies.clear(redirect, settings, state)
         return redirect
     oauth_cookies.clear(response, settings, state)
-    result = await _oauth_sign_in(user, provider, auth, mfa, client)
+    result = await _oauth_sign_in(user, provider, mfa, sign_in)
     return result if isinstance(result, MfaChallenge) else _pair(result)
 
 
@@ -325,7 +327,7 @@ async def oauth_token(
     session: SessionDep,
     auth: AuthServiceDep,
     mfa: MfaServiceDep,
-    client: ClientDep,
+    sign_in: SignInDep,
     settings: SettingsDep,
     request: Request,
     response: Response,
@@ -333,7 +335,7 @@ async def oauth_token(
     """Exchange the code from the callback redirect. Same answers as ``/auth/login``,
     including ``X-Token-Delivery: cookie`` and the two-factor challenge."""
     user, provider = await oauth.redeem_handoff(session, body.code, body.code_verifier, auth.audit)
-    result = await _oauth_sign_in(user, provider, auth, mfa, client)
+    result = await _oauth_sign_in(user, provider, mfa, sign_in)
     if isinstance(result, MfaChallenge):
         return result
     return session_cookies.deliver(

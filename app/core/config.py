@@ -101,6 +101,14 @@ class Settings(BaseSettings):
     password_reset_max_per_ip: int = Field(default=10, ge=1)
     password_reset_window_seconds: int = Field(default=3600, ge=1)
 
+    # --- new sign-in emails --------------------------------------------------------------
+    # Email the owner when a browser that hasn't signed in before signs in.
+    new_device_emails: bool = True
+    # Per account and hour; further new devices are still audited.
+    new_device_email_limit: int = Field(default=5, ge=1)
+    # A device not seen for this long counts as new again. Browsers cap cookies at 400 days.
+    known_device_ttl_seconds: int = Field(default=180 * 24 * 3600, ge=3600, le=400 * 24 * 3600)
+
     # Without SMTP_HOST the email is only logged (development).
     smtp_host: str | None = None
     smtp_port: int = 587

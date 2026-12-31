@@ -80,7 +80,9 @@ async def test_json_login_is_unchanged(browser: httpx.AsyncClient, make_user: Us
     r = await browser.post("/auth/login", json={"email": "alice@example.com", "password": PASSWORD})
     assert r.json()["refresh_token"]
     assert r.json()["csrf_token"] is None
-    assert "set-cookie" not in r.headers
+    # The device cookie is the only one: no session or CSRF cookie without opting in.
+    [cookie] = r.headers.get_list("set-cookie")
+    assert cookie.startswith("__Host-safs_device_")
 
 
 # --- refresh ----------------------------------------------------------------------------

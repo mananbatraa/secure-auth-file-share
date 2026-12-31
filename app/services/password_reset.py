@@ -31,7 +31,7 @@ from app.core.security import (
 from app.models import User
 from app.services.audit import AuditAction, Outcome
 from app.services.auth import AuthService, normalize_email, validate_password
-from app.services.mailer import Mail, Mailer
+from app.services.mailer import Mail
 
 log = structlog.get_logger(__name__)
 
@@ -127,11 +127,3 @@ class PasswordResetService:
         await self.session.commit()
         log.info("password_reset", user_id=str(user.id))
         return user
-
-
-async def deliver_quietly(mailer: Mailer, mail: Mail) -> None:
-    """Background-task sender: a mail outage is logged, never surfaced to the requester."""
-    try:
-        await mailer.send(mail)
-    except Exception:
-        log.exception("password_reset_email_failed")

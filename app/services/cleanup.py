@@ -14,7 +14,8 @@ What gets removed:
   replayed rotated token is still recognised as reuse and revokes its family;
 * **file grants** past their ``expires_at`` (they already grant nothing);
 * **share links** expired or revoked for longer than the retention period, so owners can
-  still see recently dead links in their listing.
+  still see recently dead links in their listing;
+* **known devices** not seen for ``known_device_ttl_seconds`` (they count as new again).
 
 Each sweep that removes something writes one ``maintenance.cleanup`` audit event with the
 counts. The audit log itself is append-only and never cleaned here.
@@ -32,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.security import utcnow
-from app.models import FilePermission, RefreshToken, ShareLink, UploadIntent
+from app.models import FilePermission, KnownDevice, RefreshToken, ShareLink, UploadIntent
 from app.services.audit import AuditAction, AuditLog
 from app.services.storage import ObjectStorage
 
@@ -46,10 +47,17 @@ class CleanupReport:
     refresh_tokens: int = 0
     file_grants: int = 0
     share_links: int = 0
+    known_devices: int = 0
 
     @property
     def total_rows(self) -> int:
-        return self.upload_intents + self.refresh_tokens + self.file_grants + self.share_links
+        return (
+            self.upload_intents
+            + self.refresh_tokens
+            + self.file_grants
+            + self.share_links
+            + self.known_devices
+        )
 
     def as_dict(self) -> dict[str, int]:
         return asdict(self)
@@ -81,6 +89,7 @@ class CleanupService:
                 FilePermission, FilePermission.expires_at < utcnow()
             )
             report.share_links = await self._sweep_rows(ShareLink, self._dead_link_clause())
+            report.known_devices = await self._sweep_rows(KnownDevice, self._stale_device_clause())
             if report.total_rows:
                 await self._audit(report)
         log.info("cleanup_finished", dry_run=dry_run, **report.as_dict())
@@ -94,6 +103,10 @@ class CleanupService:
     def _dead_link_clause(self) -> Any:
         cutoff = self._retention_cutoff()
         return or_(ShareLink.expires_at < cutoff, ShareLink.revoked_at < cutoff)
+
+    def _stale_device_clause(self) -> Any:
+        ttl = timedelta(seconds=self.settings.known_device_ttl_seconds)
+        return KnownDevice.last_seen_at < utcnow() - ttl
 
     def _intent_cutoff(self) -> Any:
         return utcnow() - timedelta(seconds=self.settings.cleanup_upload_grace_seconds)
@@ -171,6 +184,7 @@ class CleanupService:
             )
             report.file_grants = await count(FilePermission, FilePermission.expires_at < utcnow())
             report.share_links = await count(ShareLink, self._dead_link_clause())
+            report.known_devices = await count(KnownDevice, self._stale_device_clause())
 
     async def _audit(self, report: CleanupReport) -> None:
         async with self.sessionmaker() as session:

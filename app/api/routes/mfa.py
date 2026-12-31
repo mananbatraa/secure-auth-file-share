@@ -6,7 +6,8 @@ from fastapi import APIRouter, Request, status
 from fastapi.responses import Response
 
 from app.api import session_cookies
-from app.api.deps import AuthServiceDep, ClientDep, CurrentUser, MfaServiceDep, SettingsDep
+from app.api.deps import CurrentUser, MfaServiceDep, SettingsDep
+from app.api.sign_in import SignInDep
 from app.schemas.auth import (
     MfaDisableRequest,
     MfaPasskeyOptionsRequest,
@@ -101,8 +102,7 @@ async def mfa_passkey_options(
 async def mfa_verify(
     body: MfaVerifyRequest,
     mfa: MfaServiceDep,
-    auth: AuthServiceDep,
-    client: ClientDep,
+    sign_in: SignInDep,
     settings: SettingsDep,
     request: Request,
     response: Response,
@@ -130,7 +130,7 @@ async def mfa_verify(
     if method.startswith("oauth:"):
         action = AuditAction.OAUTH_LOGIN
         details["provider"] = method.removeprefix("oauth:")
-    tokens = await auth.complete_login(verified.user, client, action=action, details=details)
+    tokens = await sign_in.complete(verified.user, action=action, details=details)
     return session_cookies.deliver(
         tokens, response, settings, cookie=session_cookies.wants_cookie(request)
     )

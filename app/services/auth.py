@@ -31,8 +31,9 @@ from app.core.security import (
     utcnow,
     verify_password,
 )
-from app.models import RefreshToken, User
+from app.models import KnownDevice, RefreshToken, User
 from app.services.audit import AuditAction, AuditLog, Outcome
+from app.services.devices import DeviceCheck, DeviceService
 
 log = structlog.get_logger(__name__)
 
@@ -85,6 +86,7 @@ class AuthService:
         self.session = session
         self.settings = settings
         self.audit = audit or AuditLog(session)
+        self.devices = DeviceService(session, settings, self.audit)
 
     # --- accounts -----------------------------------------------------------------------
     async def register(self, email: str, password: str, *, role: Role = Role.MEMBER) -> User:
@@ -199,14 +201,23 @@ class AuthService:
         *,
         action: AuditAction = AuditAction.LOGIN,
         details: dict[str, Any] | None = None,
-    ) -> IssuedTokens:
-        """Record the sign-in and open a session (commits)."""
+        device_token: str | None = None,
+    ) -> tuple[IssuedTokens, DeviceCheck]:
+        """Record the sign-in, open a session and check the device (commits)."""
         self.audit.record(
             action, actor_id=user.id, target_type="user", target_id=user.id, **(details or {})
         )
-        tokens, _ = await self.issue_tokens(user, client)
+        tokens, row = await self.issue_tokens(user, client, commit=False)
+        device = await self.devices.check_in(
+            user,
+            device_token,
+            session_id=row.family_id,
+            user_agent=client.user_agent,
+            ip_address=client.ip_address,
+        )
+        await self.session.commit()
         log.info("login_succeeded", user_id=str(user.id), **(details or {}))
-        return tokens
+        return tokens, device
 
     async def rotate(self, raw_refresh: str, client: ClientInfo) -> IssuedTokens:
         """Exchange a refresh token for a new pair.
@@ -276,7 +287,9 @@ class AuthService:
     async def revoke_all_sessions(
         self, user: User, *, commit: bool = True, audit: bool = True
     ) -> None:
-        """Revoke every refresh token and invalidate outstanding access tokens."""
+        """Revoke every refresh token, invalidate outstanding access tokens and forget the
+        devices, so whichever of them signs in next is reported to the owner."""
+        await self.devices.forget(user.id)
         await self.session.execute(
             update(RefreshToken)
             .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
@@ -330,12 +343,18 @@ class AuthService:
         ]
 
     async def revoke_session(
-        self, user_id: uuid.UUID, session_id: uuid.UUID, *, actor_id: uuid.UUID
+        self,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        *,
+        actor_id: uuid.UUID,
+        forget_device: bool = True,
     ) -> None:
         """End one session: its refresh token stops working and so do its access tokens.
 
         Scoped to ``user_id`` so one user can't probe or end another's sessions (404).
-        Idempotent for a session that is already over.
+        Idempotent for a session that is already over. ``forget_device`` also makes the
+        device count as new if it ever signs in again.
         """
         owned = await self.session.scalar(
             select(func.count())
@@ -345,6 +364,8 @@ class AuthService:
         if not owned:
             raise NotFound("Session not found")
         await self._revoke_family(session_id)
+        if forget_device:
+            await self.devices.forget(user_id, KnownDevice.session_id == session_id)
         self.audit.record(
             AuditAction.SESSION_REVOKED,
             actor_id=actor_id,
@@ -370,6 +391,7 @@ class AuthService:
             )
             .values(revoked_at=utcnow())
         )
+        await self.devices.forget(user.id, KnownDevice.session_id != current)
         families = ending
         self.audit.record(
             AuditAction.SESSIONS_REVOKED_OTHERS,

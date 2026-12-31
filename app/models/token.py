@@ -32,3 +32,20 @@ class RefreshToken(TimestampMixin, Base):
     )
     user_agent: Mapped[str | None] = mapped_column(String(512))
     ip_address: Mapped[str | None] = mapped_column(String(64))
+
+
+class KnownDevice(TimestampMixin, Base):
+    """A browser that has signed in to an account before, recognised by a random token it
+    keeps in a cookie. Only the token's hash is stored."""
+
+    __tablename__ = "known_devices"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    # The session (token family) of its latest sign-in: ending that session from another
+    # device also forgets this one.
+    session_id: Mapped[uuid.UUID]
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
