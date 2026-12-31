@@ -92,9 +92,17 @@ Handoff notes between build runs. Slot: Nov 20-21 2026 (runs at 10:40 AM, 4:40 P
 - Sign-ins in flight during the deploy have to be restarted (their state has no cookie).
 - Ideas next: "new sign-in" email for an unseen device; passkey-only 2FA with recovery codes on opt-in.
 
+## Improvement (Dec 31, 2026): new sign-in emails
+
+- Every sign-in path (password, OAuth JSON and handoff, 2FA, passkey) now ends in `SignIn.complete` (`app/api/sign_in.py`): opens the session, checks the per-account device cookie (`app/api/device_cookie.py`), schedules the mail after the response. Logic in `app/services/devices.py`, table `known_devices` (migration 0008), swept by the cleanup worker after `KNOWN_DEVICE_TTL_SECONDS`.
+- Revoking someone else's session forgets its device; sign-out-everywhere, password change and reset forget all; plain logout keeps it. Unverified accounts are neither mailed nor remembered. First device of an account under an hour old is trusted unless a session was already ended.
+- Existing users get one mail at their first sign-in after the deploy (their browsers have no cookie yet).
+- `tests/api/test_new_device.py`, `tests/unit/test_devices.py`, one cleanup test: 37 new tests. Two existing tests that asserted "no cookies at all" now assert that the device cookie is the only one.
+- Ideas next: `client_info` trusts the leftmost `X-Forwarded-For` entry, which a client can forge behind an appending proxy (per-IP limits, audit IPs): count trusted hops instead; passkey-only 2FA with recovery codes on opt-in; mails for password, 2FA and passkey changes.
+
 ## Test status (final)
 
-- **ALL TESTS PASSING**: 460 passed, 0 failed, 99% line+branch coverage (334 at the end of the slot, then 49 with passkeys, 16 with sessions, 18 with passkey 2FA, 43 with OAuth for browser apps). Two of them need a real Redis (`TEST_REDIS_URL`).
+- **ALL TESTS PASSING**: 497 passed, 0 failed, 99% line+branch coverage (334 at the end of the slot, then 49 with passkeys, 16 with sessions, 18 with passkey 2FA, 43 with OAuth for browser apps, 37 with new sign-in emails). Two of them need a real Redis (`TEST_REDIS_URL`).
 - `ruff check`, `ruff format --check`, `mypy --strict` (app + tests) all clean.
 - k6 load test passes all thresholds (3 runs locally).
 - Docker image not built in the sandbox (package downloads are blocked there); CI builds it.

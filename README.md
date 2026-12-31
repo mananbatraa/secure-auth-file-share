@@ -7,6 +7,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **JWT access tokens** (short-lived) plus **opaque refresh tokens with rotation and reuse detection**. Replaying a rotated refresh token revokes the whole session family.
 - **Instant revocation**: "log out everywhere", password changes, role changes and deactivation invalidate outstanding access tokens immediately, without a token blocklist.
 - **Device (session) management**: list your signed-in devices (first sign-in, last refresh, IP, user agent, which one is "this device"), sign one out, or sign out everywhere else. Access tokens carry their session id, so ending a session (or logging out, or a detected refresh-token replay) kills that session's access tokens at once, not 15 minutes later. Admins can see and end a user's sessions too.
+- **New sign-in emails**: when a browser that hasn't been seen on the account signs in (password, OAuth, 2FA or passkey), the owner is told which browser, from where and when. Devices are recognised by a random cookie, not by a forgeable user agent or IP.
 - **OAuth login** with GitHub and Google (authorization code + `state` + PKCE), linking accounts by *verified* email only. Each sign-in is **tied to the browser that started it** (no login CSRF), and a frontend gets its tokens through a **one-time code bound to its own PKCE challenge**, never in a URL.
 - **Email verification** for password sign-ups: signed, expiring links bound to the address; unverified accounts can sign in and read what is shared with them but can't upload or share. Signing in with OAuth over an unverified squatted account strips its password and sessions (pre-account-takeover defense).
 - **Password reset by email** that doesn't reveal which addresses have accounts, with single-use links bound to the current password and a sign-out everywhere on success.
@@ -19,7 +20,7 @@ A FastAPI backend with production-style authentication and file sharing:
 - **Direct-to-S3 uploads** for large files: a presigned POST pinned to the key, exact size, content type and SHA-256, followed by a confirm step that re-verifies the stored object and deletes anything that doesn't match.
 - **Append-only audit log** of every security-relevant event (logins with failure reason, throttling, token reuse, admin changes, grants, share-link use), enforced by a Postgres trigger and queryable by admins.
 - **Background cleanup worker** that removes expired upload intents (and the objects they left in S3), expired refresh tokens, grants and dead share links in small `SKIP LOCKED` batches.
-- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **460 tests at 99% coverage**, `ruff` + strict `mypy`.
+- Postgres via async SQLAlchemy 2, **Alembic** migrations, Docker Compose stack, CI on GitHub Actions, **497 tests at 99% coverage**, `ruff` + strict `mypy`.
 - **Load-tested security limits**: a k6 run in CI fires 200 concurrent redemptions at a 25-download link and 150 concurrent guesses at one account, and fails unless exactly 25 downloads and exactly 5 password checks get through ([results](#load-test)).
 
 ## Architecture
@@ -44,11 +45,11 @@ File bytes never stream back through the API. The API authorizes the request, th
 ```
 app/
   core/       config (env vars), security (Argon2id, JWT), RBAC, domain errors
-  models/     SQLAlchemy models: User, OAuthAccount, RefreshToken, StoredFile, FilePermission,
+  models/     SQLAlchemy models: User, OAuthAccount, RefreshToken, KnownDevice, StoredFile, FilePermission,
               ShareLink, UploadIntent, AuditEvent, RecoveryCode
   services/   auth (rotation), oauth, files (permissions, links, direct uploads), storage (S3),
               rate_limit (Lua), audit, cleanup (expiry sweeps), email_verification, mailer,
-              password_reset, mfa (TOTP, recovery codes)
+              password_reset, mfa (TOTP, recovery codes), devices (new sign-in emails)
   api/        routes + dependencies (current user, permission checks)
   resources.py  process-wide pools/clients, built in the app lifespan
   cleanup.py    `python -m app.cleanup` worker entry point
@@ -93,6 +94,18 @@ So revoking a family is enough to end a session everywhere, with no Redis blockl
 - Admins: `GET /admin/users/{id}/sessions` and `DELETE /admin/users/{id}/sessions/{sid}` for incident response, audited as `auth.session_revoked` with `by_admin: true`.
 
 `GET /auth/sessions` lists live sessions (newest token unused, unrevoked, unexpired), most recently refreshed first, with when it signed in, its last refresh, the IP and user agent of that refresh, and `current: true` on the one the request came from. Session ids are scoped to their owner: someone else's id is a `404`, as is one that doesn't exist. Access tokens minted before `sid` existed are still accepted until they expire (minutes); `logout-all` still ends them through `token_version`.
+
+### New sign-in emails
+
+Sessions let someone *look for* a strange device; this tells them there is one. Every completed sign-in goes through one step (`app/api/sign_in.py`) that checks a per-account `__Host-safs_device_*` cookie against `known_devices` (only the token's hash is stored). No match means a new device: it is remembered, audited as `auth.new_device` and, after the response, emailed to the owner.
+
+- **Recognised by a secret, not by looks.** Whoever stole a password can copy a user agent and share a network, so matching on those would stay silent exactly when it matters. The cookie grants nothing: it is only read after a sign-in succeeded.
+- **Tokens are never adopted.** An unrecognised cookie is replaced with a fresh one, so planting a token you know in someone's browser doesn't make you a known device.
+- **Ending a session you don't recognise forgets its device**, so if it gets back in you hear about it again. "Log out everywhere", a password change or a reset forgets all of them. An ordinary logout doesn't.
+- **The mail can't be written by the attacker.** The user agent is reduced to names from a fixed list ("Firefox on Windows") and the IP is quoted only if it parses as one. There is no link either, so the mail doesn't teach people to click links in security warnings.
+- **No mail to strangers.** Unverified addresses get none, and their devices aren't remembered. The first device of an account created within the last hour is taken as its owner's. At most `NEW_DEVICE_EMAIL_LIMIT` (5) mails go out per account and hour; the audit log still gets every one.
+
+Clients that don't keep cookies look new each time. A script that signs in with a password should hold on to its cookie jar or its refresh token, or the deployment can set `NEW_DEVICE_EMAILS=false`. A browser app on another origin has to call the sign-in endpoints with `credentials: "include"`.
 
 ### Direct-to-S3 uploads
 
@@ -351,6 +364,7 @@ The tests drive the real endpoints with a small software authenticator ([`tests/
 | Refresh tokens | expired more than `CLEANUP_RETENTION_SECONDS` ago (default 7 days) |
 | File grants | past `expires_at` (they already grant nothing) |
 | Share links | expired or revoked more than `CLEANUP_RETENTION_SECONDS` ago |
+| Known devices | not signed in for `KNOWN_DEVICE_TTL_SECONDS` (default 180 days) |
 
 Each sweep deletes in batches of `CLEANUP_BATCH_SIZE`, one short transaction per batch, selecting rows with `FOR UPDATE SKIP LOCKED`. Several workers can run at once, and a row that a request holds (an upload being confirmed right now) is skipped and picked up next time instead of blocking either side. Intent rows are deleted before their objects: once the row is gone nothing can complete the upload, so the object delete can't race a completion, and a failed object delete only leaves an unreferenced object. A sweep that removed anything writes one `maintenance.cleanup` audit event with the counts.
 
@@ -402,7 +416,7 @@ uv run uvicorn app.main:app_factory --factory --reload
 ```bash
 docker compose up -d postgres redis
 createdb -h localhost -U postgres fileshare_test   # once
-uv run pytest --cov=app        # 460 tests
+uv run pytest --cov=app        # 497 tests
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
